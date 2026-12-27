@@ -57,12 +57,15 @@ struct HuntXFarmView: View {
                 emptyStateView
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 8) {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
+                        spacing: 8
+                    ) {
                         ForEach(slots) { slot in
-                            slotRow(slot)
+                            slotTile(slot)
                         }
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
             }
@@ -242,8 +245,8 @@ struct HuntXFarmView: View {
         }
     }
 
-    // MARK: - Fixed-Height Slot Row (56pt)
-    private func slotRow(_ slot: HuntXSlotItem) -> some View {
+    // MARK: - Compact 3-Column Slot Tile (96pt)
+    private func slotTile(_ slot: HuntXSlotItem) -> some View {
         let isActive = store.activeFolderName == slot.container.folderName
         let isDone = store.completedFolderNames.contains(slot.container.folderName)
         let handle = store.handle(for: slot.container.folderName)
@@ -257,75 +260,83 @@ struct HuntXFarmView: View {
             badgeText = "ПРОЙДЕН"
             badgeColor = .blue
         } else {
-            badgeText = "ОЧЕРЕДЬ"
-            badgeColor = .secondary
+            badgeText = "СТАРТ"
+            badgeColor = .accentColor
         }
 
-        return HStack(spacing: 8) {
-            Text(slot.formattedIndex)
-                .font(.system(size: 14, weight: .bold, design: .monospaced))
-                .foregroundColor(isActive ? .green : .secondary)
-                .frame(width: 36, alignment: .leading)
+        let borderColor: Color
+        if isActive {
+            borderColor = Color.green.opacity(0.75)
+        } else if isDone {
+            borderColor = Color.blue.opacity(0.35)
+        } else {
+            borderColor = Color.primary.opacity(0.08)
+        }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(slot.displayName)
-                    .font(.system(size: 15, weight: .semibold))
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(slot.formattedIndex)
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundColor(isActive ? .green : (isDone ? .blue : .secondary))
                     .lineLimit(1)
-                if !handle.isEmpty {
-                    Text(handle)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                } else if installedApps.count > 1 {
-                    Text(slot.appModel.displayName)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
+
+                Spacer(minLength: 2)
+
+                Button {
+                    selectedSlotForDetail = slot
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 24, height: 22)
+                        .background(Color(UIColor.secondarySystemFill))
+                        .foregroundColor(.primary)
+                        .cornerRadius(6)
                 }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(String(format: "btn_slot_menu_%02d", slot.index))
             }
-
-            Spacer(minLength: 4)
-
-            Text(badgeText)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(badgeColor)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(badgeColor.opacity(0.14))
-                .cornerRadius(5)
 
             Button {
                 launchSlot(slot)
             } label: {
-                Text("СТАРТ")
-                    .font(.system(size: 12, weight: .bold))
-                    .frame(width: 66, height: 34)
-                    .background(isActive ? Color.green : Color.accentColor)
-                    .foregroundColor(.white)
-                    .cornerRadius(8)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(slot.displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if !handle.isEmpty {
+                        Text(handle)
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Text(badgeText)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(isActive || !isDone ? .white : badgeColor)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                        .background(isActive || !isDone ? badgeColor : badgeColor.opacity(0.16))
+                        .cornerRadius(6)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(isLaunching)
             .accessibilityIdentifier(String(format: "btn_start_%02d", slot.index))
-
-            Button {
-                selectedSlotForDetail = slot
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 30, height: 34)
-                    .background(Color(UIColor.secondarySystemFill))
-                    .foregroundColor(.primary)
-                    .cornerRadius(8)
-            }
-            .accessibilityIdentifier(String(format: "btn_slot_menu_%02d", slot.index))
         }
-        .padding(.horizontal, 10)
-        .frame(height: 56)
+        .padding(8)
+        .frame(height: 96)
         .background(Color(UIColor.secondarySystemGroupedBackground))
         .cornerRadius(12)
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(isActive ? Color.green.opacity(0.55) : Color.primary.opacity(0.05), lineWidth: isActive ? 1.5 : 1)
+                .stroke(borderColor, lineWidth: isActive ? 1.5 : 1)
         )
     }
 
