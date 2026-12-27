@@ -394,6 +394,7 @@ struct HuntXFarmView: View {
 
         // Ensure maximized multitask window so TikTok opens fullscreen immediately
         UserDefaults.standard.set(true, forKey: "LCLaunchMultitaskMaximized")
+        LCUtils.appGroupUserDefault.set(0, forKey: "LCMultitaskMode")
 
         HuntXOverlayManager.shared.prepareLaunch(slot: slot) {
             DispatchQueue.main.async {
