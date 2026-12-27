@@ -28,8 +28,7 @@ workflows:
             -project "LiveContainer.xcodeproj" \
             -sdk iphoneos \
             -arch arm64 \
-            -configuration Release \
-            CODE_SIGNING_ALLOWED=NO
+            -configuration Release
       - name: Package IPA
         script: |
           set -eo pipefail
