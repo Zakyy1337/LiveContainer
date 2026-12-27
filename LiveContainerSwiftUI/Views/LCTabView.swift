@@ -25,14 +25,14 @@ struct LCTabView: View {
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
     
     var body: some View {
-        HuntXFarmView(showNativeLC: $showNativeLC)
-            .sheet(isPresented: $showNativeLC) {
+        Group {
+            if showNativeLC {
                 VStack(spacing: 0) {
                     HStack {
                         Text("LiveContainer")
                             .font(.system(size: 16, weight: .bold))
                         Spacer()
-                        Button("Готово") {
+                        Button("← Слоты") {
                             showNativeLC = false
                         }
                         .font(.system(size: 15, weight: .semibold))
@@ -53,7 +53,10 @@ struct LCTabView: View {
                         }
                     }
                 }
+            } else {
+                HuntXFarmView(showNativeLC: $showNativeLC)
             }
+        }
         .downloadAlert(helper: downloadHelper)
         .environmentObject(downloadHelper)
         .alert("lc.common.error".loc, isPresented: $errorShow){
