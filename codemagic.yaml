@@ -1,0 +1,42 @@
+workflows:
+  huntx-container-ios:
+    name: HuntX Container (iOS IPA)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        scheme: LiveContainer
+        archive_path: archive
+    scripts:
+      - name: Initialize git submodules
+        script: |
+          git submodule update --init --recursive
+      - name: Show Xcode & SDK info
+        script: |
+          xcodebuild -version
+          xcodebuild -showsdks
+      - name: Install build tools (wget, ldid)
+        script: |
+          brew install wget ldid || true
+      - name: Archive LiveContainer
+        script: |
+          set -eo pipefail
+          xcodebuild archive \
+            -archivePath "$archive_path" \
+            -scheme "$scheme" \
+            -project "LiveContainer.xcodeproj" \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Package IPA
+        script: |
+          set -eo pipefail
+          sh .github/build_github.sh
+          cp "$scheme.ipa" "HuntXContainer.ipa"
+          ls -lh *.ipa
+    artifacts:
+      - HuntXContainer.ipa
+      - LiveContainer.ipa
+      - LiveContainer+SideStore.ipa
