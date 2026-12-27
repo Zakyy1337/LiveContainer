@@ -21,7 +21,11 @@
 - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC {
     self = [super initWithNibName:nil bundle:nil];
     self.view = [[UIStackView alloc] initWithFrame:self.view.frame];
-    [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
+    UIView *huntXHostView = MultitaskDockManager.shared.windowHostingView;
+    huntXHostView.frame = huntXHostView.superview.bounds;
+    huntXHostView.layer.zPosition = 500000;
+    [huntXHostView.superview bringSubviewToFront:huntXHostView];
+    [huntXHostView addSubview:self.view];
     [rootVC addChildViewController:self];
     
     _dataUUID = dataUUID;

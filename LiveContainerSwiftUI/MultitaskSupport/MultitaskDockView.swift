@@ -286,7 +286,11 @@ class AppInfoProvider {
     
     override init() {
         super.init()
-        keyWindow!.rootViewController!.view.subviews.first!.addSubview(self.windowHostingView)
+        if let rootView = keyWindow?.rootViewController?.view {
+            self.windowHostingView.frame = rootView.bounds
+            self.windowHostingView.layer.zPosition = 500000
+            rootView.addSubview(self.windowHostingView)
+        }
         setupDockView()
         NotificationCenter.default.addObserver(
             self,
@@ -447,6 +451,7 @@ class AppInfoProvider {
     }
     
     @objc public func showDock() {
+        if HuntXOverlayManager.shared.isActive { return }
         guard isDockEnabled() else { return }
         guard !isVisible, let hostingController = hostingController else { return }
         

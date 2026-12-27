@@ -10,6 +10,7 @@ import UIKit
     @objc public static let shared = HuntXOverlayManager()
 
     private var closeHandlers: [String: () -> Void] = [:]
+    @objc public var isActive: Bool { !closeHandlers.isEmpty || activeSlot != nil }
     private var activeDataUUID: String?
     private var activeSlotBadge: String = "#01"
     private var activeSlotName: String = ""
