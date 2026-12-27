@@ -91,6 +91,10 @@
         [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 rightMargin:-4.0];
     });
 
+    [HuntXOverlayManager.shared registerWindowWithDataUUID:dataUUID closeHandler:^{
+        [weakSelf closeWindow];
+    }];
+
     return self;
 }
 
@@ -330,6 +334,7 @@
         
         MultitaskDockManager *dock = [MultitaskDockManager shared];
         [dock removeRunningApp:self.dataUUID];
+        [HuntXOverlayManager.shared handleWindowDidExitWithDataUUID:self.dataUUID];
         
         self.view.layer.masksToBounds = NO;
         [UIView transitionWithView:self.view duration:0.4 options:UIViewAnimationOptionTransitionCurlUp animations:^{

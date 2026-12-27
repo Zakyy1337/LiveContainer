@@ -10,6 +10,7 @@ import SwiftUI
 
 struct LCTabView: View {
     @State private var showHiddenAppsPage = false
+    @State private var showNativeLC = false
     @State var errorShow = false
     @State var crashReportShow = false
     @State var errorInfo = ""
@@ -24,16 +25,35 @@ struct LCTabView: View {
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
     
     var body: some View {
-        TabView(selection: $sharedModel.selectedTab) {
-            ForEach(sharedModel.visibleTabs) { tab in
-                tabContent(tab)
-                    .tabItem {
-                        Label(tab.title, systemImage: tab.systemImage)
+        HuntXFarmView(showNativeLC: $showNativeLC)
+            .sheet(isPresented: $showNativeLC) {
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("LiveContainer")
+                            .font(.system(size: 16, weight: .bold))
+                        Spacer()
+                        Button("Готово") {
+                            showNativeLC = false
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .accessibilityIdentifier("btn_close_native_lc")
                     }
-                    .badge(sharedModel.tabBadges[tab.id].map { Text(verbatim: $0) })
-                    .tag(tab.id)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color(UIColor.secondarySystemGroupedBackground))
+                    Divider()
+                    TabView(selection: $sharedModel.selectedTab) {
+                        ForEach(sharedModel.visibleTabs) { tab in
+                            tabContent(tab)
+                                .tabItem {
+                                    Label(tab.title, systemImage: tab.systemImage)
+                                }
+                                .badge(sharedModel.tabBadges[tab.id].map { Text(verbatim: $0) })
+                                .tag(tab.id)
+                        }
+                    }
+                }
             }
-        }
         .downloadAlert(helper: downloadHelper)
         .environmentObject(downloadHelper)
         .alert("lc.common.error".loc, isPresented: $errorShow){
@@ -138,6 +158,7 @@ struct LCTabView: View {
         case "certificate":
             sharedModel.selectedTab = "settings"
             sharedModel.settingsDeepLink = url
+            showNativeLC = true
         default:
             LCUITweakHelper.handle(url)
         }
@@ -147,6 +168,7 @@ struct LCTabView: View {
         sharedModel.appRequest = request
         if sharedModel.tabLayout.isVisible("apps") {
             sharedModel.selectedTab = "apps"
+            showNativeLC = true
         } else {
             showHiddenAppsPage = true
         }
