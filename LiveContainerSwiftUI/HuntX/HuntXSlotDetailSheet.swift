@@ -150,6 +150,8 @@ struct HuntXSlotDetailSheet: View {
             slot.appModel.appInfo.containers = slot.appModel.uiContainers
         }
         store.setHandle(handleText, for: slot.container.folderName)
+        sharedModel.objectWillChange.send()
+        store.bumpRevision()
     }
 
     private func refreshSize() {
@@ -222,6 +224,8 @@ struct HuntXSlotDetailSheet: View {
             slot.appModel.appInfo.containers = slot.appModel.uiContainers
             sharedModel.appDataFolderNames.removeAll { $0 == slot.container.folderName }
             store.removeMetadata(for: slot.container.folderName)
+            sharedModel.objectWillChange.send()
+            store.bumpRevision()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

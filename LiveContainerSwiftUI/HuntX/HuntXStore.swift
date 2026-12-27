@@ -119,6 +119,12 @@ final class HuntXStore: ObservableObject {
         static let selectedAppFilter = "HuntX.selectedAppFilter"
     }
 
+    @Published var revision: Int = 0
+
+    func bumpRevision() {
+        revision &+= 1
+    }
+
     @Published var handles: [String: String] {
         didSet { UserDefaults.standard.set(handles, forKey: Keys.handles) }
     }
@@ -317,6 +323,8 @@ final class HuntXStore: ObservableObject {
         }
 
         appModel.appInfo.containers = appModel.uiContainers
+        sharedModel.objectWillChange.send()
+        bumpRevision()
         return created
     }
 }

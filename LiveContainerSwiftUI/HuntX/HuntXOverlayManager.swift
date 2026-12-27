@@ -51,6 +51,27 @@ import UIKit
             }
 
             self.showOverlayPill()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.bringOverlayToFrontIfNeeded()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.bringOverlayToFrontIfNeeded()
+            }
+        }
+    }
+
+    private func bringOverlayToFrontIfNeeded() {
+        guard !closeHandlers.isEmpty, let window = activeKeyWindow() else { return }
+        if let pill = pillView {
+            if pill.superview !== window {
+                pill.removeFromSuperview()
+                window.addSubview(pill)
+            }
+            pill.layer.zPosition = 999999
+            window.bringSubviewToFront(pill)
+            pill.isHidden = false
+        } else {
+            showOverlayPill()
         }
     }
 
@@ -155,6 +176,7 @@ import UIKit
         container.layer.shadowRadius = 8
         container.layer.shadowOffset = CGSize(width: 0, height: 3)
         container.accessibilityIdentifier = "huntx_floating_pill"
+        container.layer.zPosition = 999999
 
         let stack = UIStackView()
         stack.axis = .horizontal
