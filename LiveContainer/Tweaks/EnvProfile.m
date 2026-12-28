@@ -411,6 +411,16 @@ static NSDictionary *env_generate_default_profile(NSString * _Nullable existingI
         @"language": @"",
         @"region": @"",
         @"isolatePasteboard": @(YES),
+        @"motionNoise": @(YES),
+        @"motionSeed": @(arc4random()),
+        @"motionAmplitude": @(0.75 + env_random_unit() * 0.60),
+        @"motionPitchDeg": @(32.0 + env_random_unit() * 26.0),
+        @"motionRollDeg": @(-8.0 + env_random_unit() * 16.0),
+        @"brightnessBase": @(0.35 + env_random_unit() * 0.47),
+        @"volumeBase": @(0.22 + env_random_unit() * 0.54),
+        @"audioRoute": @"",
+        @"networkType": @"",
+        @"maskLC": @(YES),
         @"createdAt": @(now)
     };
 }
@@ -604,5 +614,11 @@ void EnvProfileGuestHooksInit(NSString *containerInfoPath, NSString *containerUU
         } else {
             gIsolatePasteboard = NO;
         }
+
+        // 8. CoreMotion hand-held synthesis & tremor
+        EnvProfileMotionHooksInit(profile);
+
+        // 9. Brightness, audio volume/route, network reachability/radio, maskLC config
+        EnvProfileMediaNetHooksInit(profile);
     });
 }

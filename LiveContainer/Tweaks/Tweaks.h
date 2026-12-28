@@ -17,6 +17,9 @@ void NSURLSCGuestHooksInit(void);
 void initDead10ccFix(void);
 void IDFVHookInit(NSUUID* uuid);
 void EnvProfileGuestHooksInit(NSString *containerInfoPath, NSString *containerUUID);
+void EnvProfileMotionHooksInit(NSDictionary *profile);
+void EnvProfileMediaNetHooksInit(NSDictionary *profile);
+void EnvProfilePostBootstrapMaskInit(NSString *guestBundlePath, const char *guestExecPath);
 void NSExtensionGuestHooksInit(NSURL *appURL, NSURL *containerURL);
 void GuestExtensionHooksInit(void);
 

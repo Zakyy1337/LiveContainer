@@ -20,7 +20,20 @@ struct LCContainerEnvProfile: Equatable {
     var language: String           // "" = real device preferred language
     var region: String             // "" = real device region
     var isolatePasteboard: Bool
+    var motionNoise: Bool
+    var motionSeed: UInt32
+    var motionAmplitude: Double
+    var motionPitchDeg: Double
+    var motionRollDeg: Double
+    var brightnessBase: Double
+    var volumeBase: Double
+    var audioRoute: String         // "", "speaker", "headphones", "bluetooth"
+    var networkType: String        // "", "wifi", "lte", "5g"
+    var maskLC: Bool
     var createdAt: Double
+
+    static let validAudioRoutes: Set<String> = ["", "speaker", "headphones", "bluetooth"]
+    static let validNetworkTypes: Set<String> = ["", "wifi", "lte", "5g"]
 
     static func generate(
         existingIDFV: String? = nil,
@@ -28,7 +41,11 @@ struct LCContainerEnvProfile: Equatable {
         locale: String = "",
         language: String = "",
         region: String = "",
-        isolatePasteboard: Bool = true
+        isolatePasteboard: Bool = true,
+        motionNoise: Bool = true,
+        audioRoute: String = "",
+        networkType: String = "",
+        maskLC: Bool = true
     ) -> LCContainerEnvProfile {
         let now = Date().timeIntervalSince1970
         let cleanExisting = existingIDFV?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -48,6 +65,16 @@ struct LCContainerEnvProfile: Equatable {
         let magBytes = Int64(magMB * 1024.0 * 1024.0)
         let diskFreeOffsetBytes = Bool.random() ? magBytes : -magBytes
 
+        let motionSeed = UInt32.random(in: 1...UInt32.max)
+        let motionAmplitude = (Double.random(in: 0.75...1.35) * 100.0).rounded() / 100.0
+        let motionPitchDeg = (Double.random(in: 32.0...58.0) * 10.0).rounded() / 10.0
+        let motionRollDeg = (Double.random(in: -8.0...8.0) * 10.0).rounded() / 10.0
+        let brightnessBase = (Double.random(in: 0.35...0.82) * 100.0).rounded() / 100.0
+        let volumeBase = (Double.random(in: 0.22...0.76) * 100.0).rounded() / 100.0
+
+        let cleanRoute = audioRoute.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanNet = networkType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
         return LCContainerEnvProfile(
             idfv: idfv,
             bootTimeEpoch: bootTimeEpoch,
@@ -60,6 +87,16 @@ struct LCContainerEnvProfile: Equatable {
             language: language.trimmingCharacters(in: .whitespacesAndNewlines),
             region: region.trimmingCharacters(in: .whitespacesAndNewlines),
             isolatePasteboard: isolatePasteboard,
+            motionNoise: motionNoise,
+            motionSeed: motionSeed,
+            motionAmplitude: motionAmplitude,
+            motionPitchDeg: motionPitchDeg,
+            motionRollDeg: motionRollDeg,
+            brightnessBase: brightnessBase,
+            volumeBase: volumeBase,
+            audioRoute: validAudioRoutes.contains(cleanRoute) ? cleanRoute : "",
+            networkType: validNetworkTypes.contains(cleanNet) ? cleanNet : "",
+            maskLC: maskLC,
             createdAt: now
         )
     }
@@ -76,6 +113,16 @@ struct LCContainerEnvProfile: Equatable {
         language: String,
         region: String,
         isolatePasteboard: Bool,
+        motionNoise: Bool,
+        motionSeed: UInt32,
+        motionAmplitude: Double,
+        motionPitchDeg: Double,
+        motionRollDeg: Double,
+        brightnessBase: Double,
+        volumeBase: Double,
+        audioRoute: String,
+        networkType: String,
+        maskLC: Bool,
         createdAt: Double
     ) {
         self.idfv = idfv
@@ -89,6 +136,16 @@ struct LCContainerEnvProfile: Equatable {
         self.language = language
         self.region = region
         self.isolatePasteboard = isolatePasteboard
+        self.motionNoise = motionNoise
+        self.motionSeed = motionSeed
+        self.motionAmplitude = motionAmplitude
+        self.motionPitchDeg = motionPitchDeg
+        self.motionRollDeg = motionRollDeg
+        self.brightnessBase = brightnessBase
+        self.volumeBase = volumeBase
+        self.audioRoute = audioRoute
+        self.networkType = networkType
+        self.maskLC = maskLC
         self.createdAt = createdAt
     }
 
@@ -107,6 +164,16 @@ struct LCContainerEnvProfile: Equatable {
         let lang = (dict["language"] as? String) ?? ""
         let reg = (dict["region"] as? String) ?? ""
         let isoPB = (dict["isolatePasteboard"] as? NSNumber)?.boolValue ?? true
+        let mNoise = (dict["motionNoise"] as? NSNumber)?.boolValue ?? true
+        let mSeed = (dict["motionSeed"] as? NSNumber)?.uint32Value ?? UInt32.random(in: 1...UInt32.max)
+        let mAmp = (dict["motionAmplitude"] as? NSNumber)?.doubleValue ?? 1.0
+        let mPitch = (dict["motionPitchDeg"] as? NSNumber)?.doubleValue ?? 45.0
+        let mRoll = (dict["motionRollDeg"] as? NSNumber)?.doubleValue ?? 0.0
+        let bright = (dict["brightnessBase"] as? NSNumber)?.doubleValue ?? 0.58
+        let vol = (dict["volumeBase"] as? NSNumber)?.doubleValue ?? 0.45
+        let route = ((dict["audioRoute"] as? String) ?? "").lowercased()
+        let net = ((dict["networkType"] as? String) ?? "").lowercased()
+        let mask = (dict["maskLC"] as? NSNumber)?.boolValue ?? true
         let created = (dict["createdAt"] as? NSNumber)?.doubleValue ?? now
 
         self.init(
@@ -121,6 +188,16 @@ struct LCContainerEnvProfile: Equatable {
             language: lang,
             region: reg,
             isolatePasteboard: isoPB,
+            motionNoise: mNoise,
+            motionSeed: mSeed,
+            motionAmplitude: mAmp,
+            motionPitchDeg: mPitch,
+            motionRollDeg: mRoll,
+            brightnessBase: bright,
+            volumeBase: vol,
+            audioRoute: Self.validAudioRoutes.contains(route) ? route : "",
+            networkType: Self.validNetworkTypes.contains(net) ? net : "",
+            maskLC: mask,
             createdAt: created
         )
     }
@@ -138,6 +215,16 @@ struct LCContainerEnvProfile: Equatable {
             "language": language,
             "region": region,
             "isolatePasteboard": isolatePasteboard,
+            "motionNoise": motionNoise,
+            "motionSeed": NSNumber(value: motionSeed),
+            "motionAmplitude": motionAmplitude,
+            "motionPitchDeg": motionPitchDeg,
+            "motionRollDeg": motionRollDeg,
+            "brightnessBase": brightnessBase,
+            "volumeBase": volumeBase,
+            "audioRoute": audioRoute,
+            "networkType": networkType,
+            "maskLC": maskLC,
             "createdAt": createdAt
         ]
     }
@@ -157,6 +244,15 @@ struct LCContainerEnvProfile: Equatable {
             "language": language,
             "region": region,
             "isolate_pasteboard": isolatePasteboard,
+            "motion_noise": motionNoise,
+            "motion_pitch_deg": motionPitchDeg,
+            "motion_roll_deg": motionRollDeg,
+            "motion_amplitude": motionAmplitude,
+            "brightness_base": (brightnessBase * 100.0).rounded() / 100.0,
+            "volume_base": (volumeBase * 100.0).rounded() / 100.0,
+            "audio_route": audioRoute,
+            "network_type": networkType,
+            "mask_lc": maskLC,
             "created_at": Int64(createdAt)
         ]
     }
@@ -316,7 +412,11 @@ class LCContainer: NSObject, ObservableObject {
             locale: preserveLocaleOverrides ? (prev?.locale ?? "") : "",
             language: preserveLocaleOverrides ? (prev?.language ?? "") : "",
             region: preserveLocaleOverrides ? (prev?.region ?? "") : "",
-            isolatePasteboard: prev?.isolatePasteboard ?? true
+            isolatePasteboard: prev?.isolatePasteboard ?? true,
+            motionNoise: prev?.motionNoise ?? true,
+            audioRoute: preserveLocaleOverrides ? (prev?.audioRoute ?? "") : "",
+            networkType: preserveLocaleOverrides ? (prev?.networkType ?? "") : "",
+            maskLC: prev?.maskLC ?? true
         )
         envProfile = fresh
         spoofIdentifierForVendor = true

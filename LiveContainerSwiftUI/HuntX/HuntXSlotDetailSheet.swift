@@ -27,6 +27,11 @@ struct HuntXSlotDetailSheet: View {
     @State private var envLanguage: String = ""
     @State private var envRegion: String = ""
     @State private var envIsolatePasteboard: Bool = true
+    @State private var envMotionNoise: Bool = true
+    @State private var envMaskLC: Bool = true
+    @State private var envAudioRoute: String = ""
+    @State private var envNetworkType: String = ""
+    @State private var envSensorsText: String = ""
 
     @State private var confirmResetData: Bool = false
     @State private var confirmDelete: Bool = false
@@ -70,6 +75,7 @@ struct HuntXSlotDetailSheet: View {
                     row("Аптайм (boottime)", envUptimeText)
                     row("Батарея", envBatteryText)
                     row("Смещение диска", envDiskOffsetText)
+                    row("Яркость / Звук / Наклон", envSensorsText)
 
                     HStack {
                         Text("Часовой пояс")
@@ -103,7 +109,21 @@ struct HuntXSlotDetailSheet: View {
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.characters)
                     }
+                    Picker("Аудио-выход", selection: $envAudioRoute) {
+                        Text("Системный").tag("")
+                        Text("Динамик").tag("speaker")
+                        Text("Наушники").tag("headphones")
+                        Text("Bluetooth").tag("bluetooth")
+                    }
+                    Picker("Тип сети", selection: $envNetworkType) {
+                        Text("Системный").tag("")
+                        Text("Wi-Fi").tag("wifi")
+                        Text("LTE").tag("lte")
+                        Text("5G").tag("5g")
+                    }
+                    Toggle("Дрожание руки (CoreMotion)", isOn: $envMotionNoise)
                     Toggle("Изолировать буфер обмена", isOn: $envIsolatePasteboard)
+                    Toggle("Маскировка LiveContainer", isOn: $envMaskLC)
 
                     Button {
                         confirmRegenerateEnv = true
@@ -232,6 +252,13 @@ struct HuntXSlotDetailSheet: View {
         envLanguage = profile.language
         envRegion = profile.region
         envIsolatePasteboard = profile.isolatePasteboard
+        envMotionNoise = profile.motionNoise
+        envMaskLC = profile.maskLC
+        envAudioRoute = profile.audioRoute
+        envNetworkType = profile.networkType
+        let bPct = Int((profile.brightnessBase * 100.0).rounded())
+        let vPct = Int((profile.volumeBase * 100.0).rounded())
+        envSensorsText = "\(bPct)% / \(vPct)% / \(Int(profile.motionPitchDeg.rounded()))°"
     }
 
     private func regenerateEnvProfile() {
@@ -260,6 +287,10 @@ struct HuntXSlotDetailSheet: View {
         profile.language = envLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.region = envRegion.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         profile.isolatePasteboard = envIsolatePasteboard
+        profile.motionNoise = envMotionNoise
+        profile.maskLC = envMaskLC
+        profile.audioRoute = envAudioRoute
+        profile.networkType = envNetworkType
 
         let envChanged = (slot.container.envProfile != profile)
         slot.container.envProfile = profile

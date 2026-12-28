@@ -726,6 +726,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         return appError;
     }
 
+    if (!isSideStore) {
+        EnvProfilePostBootstrapMaskInit(appBundle.bundlePath, appExecPath);
+    }
+
     // Go!
     NSLog(@"[LCBootstrap] jumping to main %p", appMain);
     int ret;

@@ -722,6 +722,18 @@ final class HuntXControlServer {
                 return (400, "Bad Request", ["ok": false, "error": "invalid_timezone", "timezone": tz])
             }
         }
+        if let rawRoute = json["audio_route"] as? String {
+            let route = rawRoute.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !LCContainerEnvProfile.validAudioRoutes.contains(route) {
+                return (400, "Bad Request", ["ok": false, "error": "invalid_audio_route", "audio_route": route])
+            }
+        }
+        if let rawNet = json["network_type"] as? String {
+            let net = rawNet.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !LCContainerEnvProfile.validNetworkTypes.contains(net) {
+                return (400, "Bad Request", ["ok": false, "error": "invalid_network_type", "network_type": net])
+            }
+        }
 
         let regenerate = (json["regenerate"] as? NSNumber)?.boolValue ?? false
         let preserveLocale = (json["preserve_locale"] as? NSNumber)?.boolValue ?? true
@@ -751,6 +763,18 @@ final class HuntXControlServer {
             }
             if let isoPB = (json["isolate_pasteboard"] as? NSNumber)?.boolValue {
                 profile.isolatePasteboard = isoPB
+            }
+            if let mNoise = (json["motion_noise"] as? NSNumber)?.boolValue {
+                profile.motionNoise = mNoise
+            }
+            if let rawRoute = json["audio_route"] as? String {
+                profile.audioRoute = rawRoute.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+            if let rawNet = json["network_type"] as? String {
+                profile.networkType = rawNet.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+            if let mask = (json["mask_lc"] as? NSNumber)?.boolValue {
+                profile.maskLC = mask
             }
 
             target.container.envProfile = profile
