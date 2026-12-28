@@ -276,8 +276,9 @@ final class HuntXStore: ObservableObject {
             }
         }
 
-        // Build free keychain group pool
-        var freeGroups = Set(0..<SharedModel.keychainAccessGroupCount)
+        // Build free keychain group pool. Group 0 is the shared/default group
+        // (TEAM.com.kdt.livecontainer.shared), so slots always get a non-zero isolated group.
+        var freeGroups = Set(1..<SharedModel.keychainAccessGroupCount)
         for existing in appModel.uiContainers {
             freeGroups.remove(existing.keychainGroupId)
         }
@@ -305,7 +306,7 @@ final class HuntXStore: ObservableObject {
                 freeGroups.remove(freeGroup)
                 keychainGroupId = freeGroup
             } else {
-                keychainGroupId = Int.random(in: 0..<SharedModel.keychainAccessGroupCount)
+                keychainGroupId = Int.random(in: 1..<SharedModel.keychainAccessGroupCount)
             }
 
             sharedModel.appDataFolderNames.append(folderUUID)
