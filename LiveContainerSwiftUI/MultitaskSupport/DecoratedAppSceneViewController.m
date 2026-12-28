@@ -98,6 +98,11 @@
     [HuntXOverlayManager.shared registerWindowWithDataUUID:dataUUID closeHandler:^{
         [weakSelf closeWindow];
     }];
+    [HuntXOverlayManager.shared registerScaleHandlersWithDataUUID:dataUUID getter:^CGFloat{
+        return weakSelf ? weakSelf.scaleRatio : 1.0;
+    } setter:^(CGFloat ratio) {
+        [weakSelf applyScaleRatio:ratio];
+    }];
 
     return self;
 }
@@ -227,8 +232,9 @@
     return containerView;
 }
 
-- (void)scaleSliderChanged:(_UIPrototypingMenuSlider *)slider {
-    self.scaleRatio = slider.value;
+- (void)applyScaleRatio:(CGFloat)ratio {
+    CGFloat clamped = MAX(0.5, MIN(2.0, ratio));
+    self.scaleRatio = clamped;
     self.appSceneVC.scaleRatio = _scaleRatio;
     if(self.appSceneVC.usesHostingControllerAPI) {
         self.appSceneVC.contentView.transform = CGAffineTransformMakeScale(_scaleRatio, _scaleRatio);
@@ -245,6 +251,10 @@
             settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
         }
     }];
+}
+
+- (void)scaleSliderChanged:(_UIPrototypingMenuSlider *)slider {
+    [self applyScaleRatio:slider.value];
 }
 
 - (void)closeWindow {

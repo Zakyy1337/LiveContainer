@@ -10,7 +10,11 @@ import UIKit
     @objc public static let shared = HuntXOverlayManager()
 
     private var closeHandlers: [String: () -> Void] = [:]
+    private var scaleGetters: [String: () -> CGFloat] = [:]
+    private var scaleSetters: [String: (CGFloat) -> Void] = [:]
     @objc public var isActive: Bool { !closeHandlers.isEmpty || activeDataUUID != nil }
+    @objc public var currentActiveDataUUID: String? { activeDataUUID }
+    var isWindowRunning: Bool { !closeHandlers.isEmpty }
     private var activeDataUUID: String?
     private var activeSlotBadge: String = "#01"
     private var activeSlotName: String = ""
@@ -76,10 +80,67 @@ import UIKit
         }
     }
 
+    @objc public func registerScaleHandlers(
+        dataUUID: String,
+        getter: @escaping () -> CGFloat,
+        setter: @escaping (CGFloat) -> Void
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.scaleGetters[dataUUID] = getter
+            self.scaleSetters[dataUUID] = setter
+        }
+    }
+
+    func currentScaleRatio() -> CGFloat {
+        if let uuid = activeDataUUID, let getter = scaleGetters[uuid] {
+            return getter()
+        }
+        if let firstGetter = scaleGetters.values.first {
+            return firstGetter()
+        }
+        return 1.0
+    }
+
+    @discardableResult
+    func setScaleRatio(_ ratio: CGFloat) -> CGFloat {
+        let clamped = max(0.5, min(2.0, ratio))
+        if let uuid = activeDataUUID, let setter = scaleSetters[uuid] {
+            setter(clamped)
+            return clamped
+        }
+        if let firstSetter = scaleSetters.values.first {
+            firstSetter(clamped)
+            return clamped
+        }
+        return currentScaleRatio()
+    }
+
+    func closeCurrentWindow(andLaunchNext: Bool = false) {
+        closeActiveWindow(andLaunchNext: andLaunchNext)
+    }
+
+    func dismissKeyboard() {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.endEditing(true)
+            }
+        }
+    }
+
     @objc public func handleWindowDidExit(dataUUID: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.closeHandlers.removeValue(forKey: dataUUID)
+            self.scaleGetters.removeValue(forKey: dataUUID)
+            self.scaleSetters.removeValue(forKey: dataUUID)
 
             // Auto-clean cache for the exited container if enabled
             let urlToClean = self.resolveContainerURL(for: dataUUID)
@@ -169,7 +230,7 @@ import UIKit
 
         let container = UIView()
         container.backgroundColor = UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.90)
-        container.layer.cornerRadius = 19
+        container.layer.cornerRadius = 16
         container.layer.borderWidth = 1
         container.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
         container.layer.shadowColor = UIColor.black.cgColor
@@ -182,20 +243,20 @@ import UIKit
         let stack = UIStackView()
         stack.axis = .horizontal
         stack.alignment = .center
-        stack.spacing = 6
+        stack.spacing = 4
         stack.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
-            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 5),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -5)
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 3),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -3)
         ])
 
         let badge = UILabel()
         badge.text = activeSlotBadge
-        badge.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .bold)
+        badge.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .bold)
         badge.textColor = UIColor(red: 0.38, green: 0.93, blue: 0.65, alpha: 1.0)
         badge.setContentHuggingPriority(.required, for: .horizontal)
         self.badgeLabel = badge
@@ -227,7 +288,7 @@ import UIKit
 
         window.addSubview(container)
         let fitted = container.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-        container.frame = CGRect(origin: .zero, size: CGSize(width: max(fitted.width, 200), height: 38))
+        container.frame = CGRect(origin: .zero, size: CGSize(width: max(fitted.width, 152), height: 32))
         hasCustomDragPosition = false
         positionPill(container, in: window)
         window.bringSubviewToFront(container)
@@ -256,10 +317,10 @@ import UIKit
         let btn = UIButton(type: .system)
         btn.setTitle(title, for: .normal)
         btn.setTitleColor(textColor, for: .normal)
-        btn.titleLabel?.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
+        btn.titleLabel?.font = UIFont.systemFont(ofSize: 11, weight: .semibold)
         btn.backgroundColor = bgColor
-        btn.layer.cornerRadius = 13
-        btn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        btn.layer.cornerRadius = 11
+        btn.contentEdgeInsets = UIEdgeInsets(top: 4, left: 7, bottom: 4, right: 7)
         btn.accessibilityIdentifier = accessibilityId
         btn.addTarget(self, action: action, for: .touchUpInside)
         return btn
@@ -269,7 +330,7 @@ import UIKit
         badgeLabel?.text = activeSlotBadge
         if let pill = pillView, let window = pill.superview {
             let fitted = pill.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-            let newWidth = max(fitted.width, 200)
+            let newWidth = max(fitted.width, 152)
             if abs(pill.frame.width - newWidth) > 2 {
                 pill.frame.size.width = newWidth
                 if !hasCustomDragPosition {
@@ -284,11 +345,11 @@ import UIKit
         let width = pill.frame.width
         let height = pill.frame.height
         let bounds = container.bounds
-        let topOffset = safe.top + 50
+        let topOffset = safe.top + 6
 
         switch HuntXStore.shared.pillPosition {
         case .topLeft:
-            pill.frame.origin = CGPoint(x: 12, y: topOffset)
+            pill.frame.origin = CGPoint(x: 8, y: topOffset)
         case .topRight:
             pill.frame.origin = CGPoint(x: max(12, bounds.width - width - 12), y: topOffset)
         case .sideLeft:
@@ -314,7 +375,7 @@ import UIKit
         let safe = superview.safeAreaInsets
         let minX: CGFloat = 8
         let maxX = max(minX, superview.bounds.width - pill.frame.width - 8)
-        let minY = safe.top + 8
+        let minY = safe.top + 4
         let maxY = max(minY, superview.bounds.height - safe.bottom - pill.frame.height - 8)
 
         let newX = min(max(pill.frame.origin.x + translation.x, minX), maxX)

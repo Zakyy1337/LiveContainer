@@ -31,6 +31,7 @@ import Intents
             LCUtils.appGroupUserDefault.setValue(UIDevice.current.buildVersion, forKey: "LCLastIOSBuildVersion")
         }
         
+        HuntXControlServer.shared.start()
         return true
     }
     
