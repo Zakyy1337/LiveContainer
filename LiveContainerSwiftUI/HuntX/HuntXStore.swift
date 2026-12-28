@@ -296,10 +296,11 @@ final class HuntXStore: ObservableObject {
 
             let newContainer = LCContainer(folderName: folderUUID, name: displayName, isShared: appModel.uiIsShared)
             newContainer.isolateAppGroup = isolateKeychain
-            newContainer.spoofIdentifierForVendor = spoofIDFV
-            if spoofIDFV {
-                newContainer.spoofedIdentifier = UUID().uuidString
-            }
+            let freshEnv = LCContainerEnvProfile.generate()
+            newContainer.envProfile = freshEnv
+            _ = spoofIDFV
+            newContainer.spoofIdentifierForVendor = true
+            newContainer.spoofedIdentifier = freshEnv.idfv
 
             let keychainGroupId: Int
             if isolateKeychain, let freeGroup = freeGroups.randomElement() {

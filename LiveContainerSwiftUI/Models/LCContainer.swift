@@ -8,6 +8,160 @@
 import Foundation
 import Combine
 
+struct LCContainerEnvProfile: Equatable {
+    var idfv: String
+    var bootTimeEpoch: Double
+    var batteryBaseLevel: Double
+    var batteryStateMode: Int      // 1 = unplugged, 2 = charging
+    var batteryDriftPerHour: Double
+    var diskFreeOffsetBytes: Int64
+    var timezone: String           // "" = real device timezone
+    var locale: String             // "" = real device locale
+    var language: String           // "" = real device preferred language
+    var region: String             // "" = real device region
+    var isolatePasteboard: Bool
+    var createdAt: Double
+
+    static func generate(
+        existingIDFV: String? = nil,
+        timezone: String = "",
+        locale: String = "",
+        language: String = "",
+        region: String = "",
+        isolatePasteboard: Bool = true
+    ) -> LCContainerEnvProfile {
+        let now = Date().timeIntervalSince1970
+        let cleanExisting = existingIDFV?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let idfv = cleanExisting.isEmpty ? UUID().uuidString : cleanExisting
+
+        let daysAgo = Double.random(in: 1.0...14.0)
+        let bootTimeEpoch = now - daysAgo * 86400.0
+
+        let batteryBaseLevel = (Double.random(in: 0.28...0.89) * 100.0).rounded() / 100.0
+        let isCharging = Int.random(in: 0..<4) == 0
+        let batteryStateMode = isCharging ? 2 : 1
+        let batteryDriftPerHour = isCharging
+            ? Double.random(in: 0.08...0.18)
+            : -Double.random(in: 0.04...0.09)
+
+        let magMB = Double.random(in: 256.0...4096.0)
+        let magBytes = Int64(magMB * 1024.0 * 1024.0)
+        let diskFreeOffsetBytes = Bool.random() ? magBytes : -magBytes
+
+        return LCContainerEnvProfile(
+            idfv: idfv,
+            bootTimeEpoch: bootTimeEpoch,
+            batteryBaseLevel: batteryBaseLevel,
+            batteryStateMode: batteryStateMode,
+            batteryDriftPerHour: batteryDriftPerHour,
+            diskFreeOffsetBytes: diskFreeOffsetBytes,
+            timezone: timezone.trimmingCharacters(in: .whitespacesAndNewlines),
+            locale: locale.trimmingCharacters(in: .whitespacesAndNewlines),
+            language: language.trimmingCharacters(in: .whitespacesAndNewlines),
+            region: region.trimmingCharacters(in: .whitespacesAndNewlines),
+            isolatePasteboard: isolatePasteboard,
+            createdAt: now
+        )
+    }
+
+    init(
+        idfv: String,
+        bootTimeEpoch: Double,
+        batteryBaseLevel: Double,
+        batteryStateMode: Int,
+        batteryDriftPerHour: Double,
+        diskFreeOffsetBytes: Int64,
+        timezone: String,
+        locale: String,
+        language: String,
+        region: String,
+        isolatePasteboard: Bool,
+        createdAt: Double
+    ) {
+        self.idfv = idfv
+        self.bootTimeEpoch = bootTimeEpoch
+        self.batteryBaseLevel = batteryBaseLevel
+        self.batteryStateMode = batteryStateMode
+        self.batteryDriftPerHour = batteryDriftPerHour
+        self.diskFreeOffsetBytes = diskFreeOffsetBytes
+        self.timezone = timezone
+        self.locale = locale
+        self.language = language
+        self.region = region
+        self.isolatePasteboard = isolatePasteboard
+        self.createdAt = createdAt
+    }
+
+    init?(dict: [String: Any]) {
+        guard let idfv = dict["idfv"] as? String, !idfv.isEmpty else {
+            return nil
+        }
+        let now = Date().timeIntervalSince1970
+        let boot = (dict["bootTimeEpoch"] as? NSNumber)?.doubleValue ?? (now - 3.0 * 86400.0)
+        let batLevel = (dict["batteryBaseLevel"] as? NSNumber)?.doubleValue ?? 0.64
+        let batMode = (dict["batteryStateMode"] as? NSNumber)?.intValue ?? 1
+        let batDrift = (dict["batteryDriftPerHour"] as? NSNumber)?.doubleValue ?? (batMode == 2 ? 0.12 : -0.06)
+        let diskOff = (dict["diskFreeOffsetBytes"] as? NSNumber)?.int64Value ?? 0
+        let tz = (dict["timezone"] as? String) ?? ""
+        let loc = (dict["locale"] as? String) ?? ""
+        let lang = (dict["language"] as? String) ?? ""
+        let reg = (dict["region"] as? String) ?? ""
+        let isoPB = (dict["isolatePasteboard"] as? NSNumber)?.boolValue ?? true
+        let created = (dict["createdAt"] as? NSNumber)?.doubleValue ?? now
+
+        self.init(
+            idfv: idfv,
+            bootTimeEpoch: boot,
+            batteryBaseLevel: batLevel,
+            batteryStateMode: batMode,
+            batteryDriftPerHour: batDrift,
+            diskFreeOffsetBytes: diskOff,
+            timezone: tz,
+            locale: loc,
+            language: lang,
+            region: reg,
+            isolatePasteboard: isoPB,
+            createdAt: created
+        )
+    }
+
+    func toPlistDict() -> [String: Any] {
+        return [
+            "idfv": idfv,
+            "bootTimeEpoch": bootTimeEpoch,
+            "batteryBaseLevel": batteryBaseLevel,
+            "batteryStateMode": batteryStateMode,
+            "batteryDriftPerHour": batteryDriftPerHour,
+            "diskFreeOffsetBytes": NSNumber(value: diskFreeOffsetBytes),
+            "timezone": timezone,
+            "locale": locale,
+            "language": language,
+            "region": region,
+            "isolatePasteboard": isolatePasteboard,
+            "createdAt": createdAt
+        ]
+    }
+
+    func toJSONDict() -> [String: Any] {
+        let now = Date().timeIntervalSince1970
+        let uptimeSec = max(0.0, now - bootTimeEpoch)
+        return [
+            "idfv": idfv,
+            "boot_time_epoch": Int64(bootTimeEpoch),
+            "uptime_sec": Int64(uptimeSec),
+            "battery_base_level": (batteryBaseLevel * 100.0).rounded() / 100.0,
+            "battery_state": batteryStateMode == 2 ? "charging" : "unplugged",
+            "disk_free_offset_bytes": diskFreeOffsetBytes,
+            "timezone": timezone,
+            "locale": locale,
+            "language": language,
+            "region": region,
+            "isolate_pasteboard": isolatePasteboard,
+            "created_at": Int64(createdAt)
+        ]
+    }
+}
+
 @objc(LCContainer)
 @objcMembers
 class LCContainer: NSObject, ObservableObject {
@@ -30,6 +184,7 @@ class LCContainer: NSObject, ObservableObject {
         }
     }
     public var spoofedIdentifier: String?
+    @nonobjc public var envProfile: LCContainerEnvProfile?
     private var infoDict : [String:Any]?
     public var containerURL : URL {
         if let resolvedContainerURL {
@@ -118,6 +273,9 @@ class LCContainer: NSObject, ObservableObject {
                 isolateAppGroup = plistInfo["isolateAppGroup"] as? Bool ?? false
                 spoofIdentifierForVendor = plistInfo["spoofIdentifierForVendor"] as? Bool ?? false
                 spoofedIdentifier = plistInfo["spoofedIdentifierForVendor"] as? String
+                if let envDict = plistInfo["envProfile"] as? [String : Any] {
+                    envProfile = LCContainerEnvProfile(dict: envDict)
+                }
             }
         } catch {
             
@@ -135,7 +293,48 @@ class LCContainer: NSObject, ObservableObject {
         return ans
     }
     
+    @nonobjc @discardableResult
+    func ensureEnvProfile(appIdentifier: String) -> LCContainerEnvProfile {
+        if let existing = envProfile {
+            return existing
+        }
+        let generated = LCContainerEnvProfile.generate(existingIDFV: spoofedIdentifier)
+        envProfile = generated
+        spoofIdentifierForVendor = true
+        spoofedIdentifier = generated.idfv
+        let kcGroup = keychainGroupId >= 0 ? keychainGroupId : Int.random(in: 1..<SharedModel.keychainAccessGroupCount)
+        makeLCContainerInfoPlist(appIdentifier: appIdentifier, keychainGroupId: kcGroup)
+        return generated
+    }
+
+    @nonobjc @discardableResult
+    func regenerateEnvProfile(appIdentifier: String, preserveLocaleOverrides: Bool = true) -> LCContainerEnvProfile {
+        let prev = envProfile
+        let fresh = LCContainerEnvProfile.generate(
+            existingIDFV: nil,
+            timezone: preserveLocaleOverrides ? (prev?.timezone ?? "") : "",
+            locale: preserveLocaleOverrides ? (prev?.locale ?? "") : "",
+            language: preserveLocaleOverrides ? (prev?.language ?? "") : "",
+            region: preserveLocaleOverrides ? (prev?.region ?? "") : "",
+            isolatePasteboard: prev?.isolatePasteboard ?? true
+        )
+        envProfile = fresh
+        spoofIdentifierForVendor = true
+        spoofedIdentifier = fresh.idfv
+        let kcGroup = keychainGroupId >= 0 ? keychainGroupId : Int.random(in: 1..<SharedModel.keychainAccessGroupCount)
+        makeLCContainerInfoPlist(appIdentifier: appIdentifier, keychainGroupId: kcGroup)
+        return fresh
+    }
+    
     func makeLCContainerInfoPlist(appIdentifier : String, keychainGroupId : Int) {
+        if envProfile == nil {
+            let generated = LCContainerEnvProfile.generate(existingIDFV: spoofedIdentifier)
+            envProfile = generated
+        }
+        if let profile = envProfile {
+            spoofIdentifierForVendor = true
+            spoofedIdentifier = profile.idfv
+        }
         infoDict = [
             "appIdentifier" : appIdentifier,
             "name" : name,
@@ -145,6 +344,9 @@ class LCContainer: NSObject, ObservableObject {
         ]
         if let spoofedIdentifier {
             infoDict!["spoofedIdentifierForVendor"] = spoofedIdentifier
+        }
+        if let envProfile {
+            infoDict!["envProfile"] = envProfile.toPlistDict()
         }
         
         do {
@@ -173,6 +375,9 @@ class LCContainer: NSObject, ObservableObject {
         isolateAppGroup = infoDict["isolateAppGroup"] as? Bool ?? false
         spoofIdentifierForVendor = infoDict["spoofIdentifierForVendor"] as? Bool ?? false
         spoofedIdentifier = infoDict["spoofedIdentifierForVendor"] as? String
+        if let envDict = infoDict["envProfile"] as? [String : Any] {
+            envProfile = LCContainerEnvProfile(dict: envDict)
+        }
     }
 }
 

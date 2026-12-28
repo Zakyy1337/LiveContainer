@@ -618,6 +618,9 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
             }
         }
     }
+    if (!isSideStore) {
+        EnvProfileGuestHooksInit(containerInfoPath, dataUUID);
+    }
     
     bool is32bit = [guestAppInfo[@"is32bit"] boolValue];
     if(is32bit) {

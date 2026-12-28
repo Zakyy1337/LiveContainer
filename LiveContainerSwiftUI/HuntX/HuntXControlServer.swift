@@ -147,6 +147,13 @@ final class HuntXControlServer {
                 let method = String(parts[0]).uppercased()
                 let rawPath = String(parts[1])
                 let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+                var queryItems: [String: String] = [:]
+                if let comps = URLComponents(string: "http://localhost" + rawPath),
+                   let items = comps.queryItems {
+                    for item in items {
+                        queryItems[item.name] = item.value ?? ""
+                    }
+                }
 
                 var contentLength = 0
                 for line in lines.dropFirst() {
@@ -169,7 +176,7 @@ final class HuntXControlServer {
                 let bodyData = bodyEnd > bodyStart ? acc.subdata(in: bodyStart..<bodyEnd) : Data()
 
                 Task {
-                    await self.routeRequest(method: method, path: path, bodyData: bodyData, connection: connection)
+                    await self.routeRequest(method: method, path: path, queryItems: queryItems, bodyData: bodyData, connection: connection)
                 }
                 return
             }
@@ -215,7 +222,7 @@ final class HuntXControlServer {
 
     // MARK: - Routing
 
-    private func routeRequest(method: String, path: String, bodyData: Data, connection: NWConnection) async {
+    private func routeRequest(method: String, path: String, queryItems: [String: String], bodyData: Data, connection: NWConnection) async {
         let json = parseJSONBody(bodyData)
 
         switch (method, path) {
@@ -304,13 +311,69 @@ final class HuntXControlServer {
             }
             sendJSON(connection: connection, body: ["ok": true])
 
+        case ("GET", "/slot/env"):
+            let qUUID = queryItems["uuid"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let qSlot = queryItems["slot"].flatMap { Int($0) }
+            let (status, reason, payload) = await getSlotEnv(slotIndex: qSlot, uuid: qUUID)
+            sendJSON(connection: connection, status: status, reason: reason, body: payload)
+
+        case ("POST", "/slot/env"):
+            let slotIndex = (json["slot"] as? NSNumber)?.intValue
+            let uuid = (json["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (status, reason, payload) = await updateSlotEnv(slotIndex: slotIndex, uuid: uuid, json: json)
+            sendJSON(connection: connection, status: status, reason: reason, body: payload)
+
+        case ("POST", "/slot/env/regenerate"):
+            let slotIndex = (json["slot"] as? NSNumber)?.intValue
+            let uuid = (json["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preserveLocale = (json["preserve_locale"] as? NSNumber)?.boolValue ?? true
+            let (status, reason, payload) = await regenerateSlotEnv(slotIndex: slotIndex, uuid: uuid, preserveLocale: preserveLocale)
+            sendJSON(connection: connection, status: status, reason: reason, body: payload)
+
+        case ("POST", "/slot/delete"):
+            let slotIndex = (json["slot"] as? NSNumber)?.intValue
+            let uuid = (json["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let forceClose = (json["force_close"] as? NSNumber)?.boolValue ?? false
+            let (status, reason, payload) = await deleteSlot(slotIndex: slotIndex, uuid: uuid, forceClose: forceClose)
+            sendJSON(connection: connection, status: status, reason: reason, body: payload)
+
         case ("POST", "/clipboard"):
             guard let text = json["text"] as? String else {
                 sendJSON(connection: connection, status: 400, reason: "Bad Request", body: ["ok": false, "error": "missing_text"])
                 return
             }
+            let explicitUUID = (json["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let clearAfter = (json["clear_after_sec"] as? NSNumber)?.doubleValue ?? 3.0
-            await MainActor.run {
+            let pbUsed: String = await MainActor.run {
+                let store = HuntXStore.shared
+                let overlay = HuntXOverlayManager.shared
+                let targetUUID = (explicitUUID?.isEmpty == false ? explicitUUID : nil)
+                    ?? overlay.currentActiveDataUUID
+                    ?? store.activeFolderName
+                var useIsolated = false
+                if let uuid = targetUUID, !uuid.isEmpty {
+                    let slots = store.buildSlots(from: DataManager.shared.model.apps)
+                    if let slot = slots.first(where: { $0.container.folderName == uuid }) {
+                        useIsolated = slot.container.envProfile?.isolatePasteboard ?? true
+                    } else {
+                        useIsolated = true
+                    }
+                }
+                if useIsolated, let uuid = targetUUID, !uuid.isEmpty {
+                    let pbNameStr = "huntx.pb.\(uuid)"
+                    let pbName = UIPasteboard.Name(pbNameStr)
+                    if let pb = UIPasteboard(name: pbName, create: true) {
+                        pb.string = text
+                        if clearAfter > 0 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + clearAfter) {
+                                if let cur = UIPasteboard(name: pbName, create: false), cur.string == text {
+                                    cur.string = ""
+                                }
+                            }
+                        }
+                        return pbNameStr
+                    }
+                }
                 UIPasteboard.general.string = text
                 if clearAfter > 0 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + clearAfter) {
@@ -319,8 +382,9 @@ final class HuntXControlServer {
                         }
                     }
                 }
+                return "general"
             }
-            sendJSON(connection: connection, body: ["ok": true, "length": text.count])
+            sendJSON(connection: connection, body: ["ok": true, "length": text.count, "pasteboard": pbUsed])
 
         default:
             sendJSON(connection: connection, status: 404, reason: "Not Found", body: ["ok": false, "error": "not_found", "path": path])
@@ -396,6 +460,7 @@ final class HuntXControlServer {
             let isActive: Bool
             let completed: Bool
             let url: URL
+            let env: [String: Any]
         }
 
         let snapshots: [SlotSnapshot] = await MainActor.run {
@@ -404,7 +469,8 @@ final class HuntXControlServer {
             let slots = store.buildSlots(from: DataManager.shared.model.apps)
             let activeUUID = overlay.currentActiveDataUUID ?? store.activeFolderName
             return slots.map { slot in
-                SlotSnapshot(
+                let profile = slot.container.ensureEnvProfile(appIdentifier: slot.appModel.bundleIdentifier)
+                return SlotSnapshot(
                     index: slot.index,
                     label: slot.formattedIndex,
                     uuid: slot.container.folderName,
@@ -412,7 +478,8 @@ final class HuntXControlServer {
                     handle: store.handle(for: slot.container.folderName),
                     isActive: slot.container.folderName == activeUUID,
                     completed: store.completedFolderNames.contains(slot.container.folderName),
-                    url: slot.container.containerURL
+                    url: slot.container.containerURL,
+                    env: profile.toJSONDict()
                 )
             }
         }
@@ -427,7 +494,8 @@ final class HuntXControlServer {
                 "handle": snap.handle,
                 "is_active": snap.isActive,
                 "completed": snap.completed,
-                "size_bytes": sizeBytes
+                "size_bytes": sizeBytes,
+                "env": snap.env
             ]
         }
         return ["ok": true, "slots": items]
@@ -624,6 +692,180 @@ final class HuntXControlServer {
                     "error": error.localizedDescription
                 ])
             }
+        }
+    }
+
+    private func getSlotEnv(slotIndex: Int?, uuid: String?) async -> (Int, String, [String: Any]) {
+        guard let target = await resolveTargetSlot(slotIndex: slotIndex, uuid: uuid) else {
+            return (404, "Not Found", ["ok": false, "error": "slot_not_found"])
+        }
+        let envDict: [String: Any] = await MainActor.run {
+            let profile = target.container.ensureEnvProfile(appIdentifier: target.appModel.bundleIdentifier)
+            return profile.toJSONDict()
+        }
+        return (200, "OK", [
+            "ok": true,
+            "uuid": target.container.folderName,
+            "label": target.formattedIndex,
+            "env": envDict
+        ])
+    }
+
+    private func updateSlotEnv(slotIndex: Int?, uuid: String?, json: [String: Any]) async -> (Int, String, [String: Any]) {
+        guard let target = await resolveTargetSlot(slotIndex: slotIndex, uuid: uuid) else {
+            return (404, "Not Found", ["ok": false, "error": "slot_not_found"])
+        }
+
+        if let rawTZ = json["timezone"] as? String {
+            let tz = rawTZ.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tz.isEmpty && TimeZone(identifier: tz) == nil {
+                return (400, "Bad Request", ["ok": false, "error": "invalid_timezone", "timezone": tz])
+            }
+        }
+
+        let regenerate = (json["regenerate"] as? NSNumber)?.boolValue ?? false
+        let preserveLocale = (json["preserve_locale"] as? NSNumber)?.boolValue ?? true
+
+        let envDict: [String: Any] = await MainActor.run {
+            var profile: LCContainerEnvProfile
+            if regenerate {
+                profile = target.container.regenerateEnvProfile(
+                    appIdentifier: target.appModel.bundleIdentifier,
+                    preserveLocaleOverrides: preserveLocale
+                )
+            } else {
+                profile = target.container.ensureEnvProfile(appIdentifier: target.appModel.bundleIdentifier)
+            }
+
+            if let rawTZ = json["timezone"] as? String {
+                profile.timezone = rawTZ.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let rawLocale = json["locale"] as? String {
+                profile.locale = rawLocale.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let rawLang = json["language"] as? String {
+                profile.language = rawLang.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let rawRegion = json["region"] as? String {
+                profile.region = rawRegion.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            }
+            if let isoPB = (json["isolate_pasteboard"] as? NSNumber)?.boolValue {
+                profile.isolatePasteboard = isoPB
+            }
+
+            target.container.envProfile = profile
+            target.container.makeLCContainerInfoPlist(
+                appIdentifier: target.appModel.bundleIdentifier,
+                keychainGroupId: target.container.keychainGroupId
+            )
+            DataManager.shared.model.objectWillChange.send()
+            HuntXStore.shared.bumpRevision()
+            return profile.toJSONDict()
+        }
+
+        return (200, "OK", [
+            "ok": true,
+            "uuid": target.container.folderName,
+            "label": target.formattedIndex,
+            "env": envDict
+        ])
+    }
+
+    private func regenerateSlotEnv(slotIndex: Int?, uuid: String?, preserveLocale: Bool) async -> (Int, String, [String: Any]) {
+        guard let target = await resolveTargetSlot(slotIndex: slotIndex, uuid: uuid) else {
+            return (404, "Not Found", ["ok": false, "error": "slot_not_found"])
+        }
+        let envDict: [String: Any] = await MainActor.run {
+            let profile = target.container.regenerateEnvProfile(
+                appIdentifier: target.appModel.bundleIdentifier,
+                preserveLocaleOverrides: preserveLocale
+            )
+            DataManager.shared.model.objectWillChange.send()
+            HuntXStore.shared.bumpRevision()
+            return profile.toJSONDict()
+        }
+        return (200, "OK", [
+            "ok": true,
+            "uuid": target.container.folderName,
+            "label": target.formattedIndex,
+            "env": envDict
+        ])
+    }
+
+    private func deleteSlot(slotIndex: Int?, uuid: String?, forceClose: Bool) async -> (Int, String, [String: Any]) {
+        guard (uuid != nil && !uuid!.isEmpty) || slotIndex != nil else {
+            return (400, "Bad Request", ["ok": false, "error": "missing_uuid_or_slot"])
+        }
+        guard let target = await resolveTargetSlot(slotIndex: slotIndex, uuid: uuid) else {
+            return (404, "Not Found", ["ok": false, "error": "slot_not_found"])
+        }
+
+        let targetUUID = target.container.folderName
+        let isRunningTarget = await MainActor.run { () -> Bool in
+            HuntXOverlayManager.shared.currentActiveDataUUID == targetUUID &&
+            HuntXOverlayManager.shared.isWindowRunning
+        }
+
+        if isRunningTarget {
+            if forceClose {
+                await MainActor.run {
+                    HuntXOverlayManager.shared.closeCurrentWindow(andLaunchNext: false)
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            } else {
+                return (409, "Conflict", [
+                    "ok": false,
+                    "error": "slot_is_active",
+                    "uuid": targetUUID
+                ])
+            }
+        }
+
+        if let usingLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: targetUUID) {
+            return (409, "Conflict", [
+                "ok": false,
+                "error": "container_in_use",
+                "using_lc": usingLC,
+                "uuid": targetUUID
+            ])
+        }
+
+        do {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: target.container.containerURL.path) {
+                try fm.removeItem(at: target.container.containerURL)
+            }
+            LCUtils.removeAppKeychain(dataUUID: targetUUID)
+            let remaining = await MainActor.run { () -> Int in
+                let sharedModel = DataManager.shared.model
+                let store = HuntXStore.shared
+                target.appModel.uiContainers.removeAll { $0.folderName == targetUUID }
+                if target.appModel.uiSelectedContainer?.folderName == targetUUID {
+                    target.appModel.uiSelectedContainer = target.appModel.uiContainers.first
+                }
+                if target.appModel.uiDefaultDataFolder == targetUUID {
+                    let nextDefault = target.appModel.uiContainers.first?.folderName
+                    target.appModel.uiDefaultDataFolder = nextDefault
+                    target.appModel.appInfo.dataUUID = nextDefault
+                }
+                target.appModel.appInfo.containers = target.appModel.uiContainers
+                sharedModel.appDataFolderNames.removeAll { $0 == targetUUID }
+                store.removeMetadata(for: targetUUID)
+                sharedModel.objectWillChange.send()
+                store.bumpRevision()
+                return store.buildSlots(from: sharedModel.apps).count
+            }
+            return (200, "OK", [
+                "ok": true,
+                "uuid": targetUUID,
+                "label": target.formattedIndex,
+                "slots_count": remaining
+            ])
+        } catch {
+            return (500, "Internal Server Error", [
+                "ok": false,
+                "error": error.localizedDescription
+            ])
         }
     }
 }
