@@ -6,11 +6,16 @@
 import Foundation
 import Network
 import UIKit
+import Photos
 import os
 
 final class HuntXControlServer {
     static let shared = HuntXControlServer()
     static let port: UInt16 = 8765
+    /// Max request size kept in memory (JSON endpoints, base64 images).
+    static let maxBodyBytes = 8_388_608
+    /// Max streamed video upload size (written to a temp file, not RAM).
+    static let maxVideoBytes = 209_715_200
 
     private let queue = DispatchQueue(label: "com.huntx.control.server", qos: .userInitiated)
     private var listener: NWListener?
@@ -121,7 +126,8 @@ final class HuntXControlServer {
                 acc.append(data)
             }
 
-            if acc.count > 1_048_576 {
+            // Header section guard (applies before we know the route).
+            if acc.count > Self.maxBodyBytes && acc.range(of: Data([13, 10, 13, 10])) == nil {
                 self.sendJSON(connection: connection, status: 413, reason: "Payload Too Large", body: ["ok": false, "error": "payload_too_large"])
                 return
             }
@@ -156,14 +162,68 @@ final class HuntXControlServer {
                 }
 
                 var contentLength = 0
+                var contentType = ""
+                var isChunked = false
                 for line in lines.dropFirst() {
                     if let colon = line.firstIndex(of: ":") {
                         let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                         if key == "content-length" {
                             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                             contentLength = Int(val) ?? 0
+                        } else if key == "content-type" {
+                            contentType = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces).lowercased()
+                        } else if key == "transfer-encoding" {
+                            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces).lowercased()
+                            if val.contains("chunked") {
+                                isChunked = true
+                            }
                         }
                     }
+                }
+
+                // Large media upload (video): stream the body straight to a temp file instead of RAM.
+                let kindParam = (queryItems["kind"] ?? queryItems["type"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+                let isVideoUpload = method == "POST" && (
+                    path == "/videos/save" ||
+                    (path == "/photos/save" && (kindParam == "video" || contentType.hasPrefix("video/")))
+                )
+                if isVideoUpload {
+                    if isChunked {
+                        self.sendJSON(connection: connection, status: 411, reason: "Length Required", body: ["ok": false, "error": "chunked_not_supported_send_content_length"])
+                        return
+                    }
+                    if contentLength <= 0 {
+                        self.sendJSON(connection: connection, status: 411, reason: "Length Required", body: ["ok": false, "error": "missing_content_length"])
+                        return
+                    }
+                    if contentLength > Self.maxVideoBytes {
+                        self.sendJSON(connection: connection, status: 413, reason: "Payload Too Large", body: ["ok": false, "error": "video_too_large", "max_bytes": Self.maxVideoBytes])
+                        return
+                    }
+                    let ext = Self.videoFileExtension(queryItems: queryItems, contentType: contentType)
+                    let tempURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("huntx_video_\(UUID().uuidString).\(ext)")
+                    guard FileManager.default.createFile(atPath: tempURL.path, contents: nil),
+                          let handle = try? FileHandle(forWritingTo: tempURL) else {
+                        self.sendJSON(connection: connection, status: 500, reason: "Internal Server Error", body: ["ok": false, "error": "temp_file_create_failed"])
+                        return
+                    }
+                    let initial = acc.subdata(in: bodyStart..<acc.count)
+                    self.receiveVideoBody(
+                        connection: connection,
+                        handle: handle,
+                        tempURL: tempURL,
+                        expected: contentLength,
+                        received: 0,
+                        chunk: initial,
+                        isComplete: isComplete
+                    )
+                    return
+                }
+
+                if acc.count > Self.maxBodyBytes {
+                    self.sendJSON(connection: connection, status: 413, reason: "Payload Too Large", body: ["ok": false, "error": "payload_too_large"])
+                    return
                 }
 
                 let currentBodyCount = acc.count - bodyStart
@@ -385,6 +445,29 @@ final class HuntXControlServer {
                 return "general"
             }
             sendJSON(connection: connection, body: ["ok": true, "length": text.count, "pasteboard": pbUsed])
+
+        case ("POST", "/videos/save"):
+            // Video bodies are streamed to a temp file in receiveHTTP and never reach this router.
+            sendJSON(connection: connection, status: 400, reason: "Bad Request", body: ["ok": false, "error": "video_body_not_streamed"])
+
+        case ("POST", "/photos/save"):
+            guard let rawB64 = (json["image_base64"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawB64.isEmpty else {
+                sendJSON(connection: connection, status: 400, reason: "Bad Request", body: ["ok": false, "error": "missing_image_base64"])
+                return
+            }
+            let cleanedB64: String
+            if let commaIdx = rawB64.firstIndex(of: ","), rawB64.hasPrefix("data:") {
+                cleanedB64 = String(rawB64[rawB64.index(after: commaIdx)...])
+            } else {
+                cleanedB64 = rawB64
+            }
+            guard let imgData = Data(base64Encoded: cleanedB64, options: .ignoreUnknownCharacters),
+                  let uiImage = UIImage(data: imgData) else {
+                sendJSON(connection: connection, status: 400, reason: "Bad Request", body: ["ok": false, "error": "invalid_image_data"])
+                return
+            }
+            let (status, reason, payload) = await savePhotoToLibrary(image: uiImage)
+            sendJSON(connection: connection, status: status, reason: reason, body: payload)
 
         default:
             sendJSON(connection: connection, status: 404, reason: "Not Found", body: ["ok": false, "error": "not_found", "path": path])
@@ -892,4 +975,186 @@ final class HuntXControlServer {
             ])
         }
     }
+
+    private func savePhotoToLibrary(image: UIImage) async -> (Int, String, [String: Any]) {
+        var auth = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if auth == .notDetermined {
+            auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        }
+        guard auth == .authorized || auth == .limited else {
+            return (403, "Forbidden", ["ok": false, "error": "photos_permission_denied", "auth_status": auth.rawValue])
+        }
+        var createdId = ""
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                PHPhotoLibrary.shared().performChanges({
+                    let req = PHAssetChangeRequest.creationRequestForAsset(from: image)
+                    createdId = req.placeholderForCreatedAsset?.localIdentifier ?? ""
+                }, completionHandler: { success, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else if success {
+                        continuation.resume(returning: ())
+                    } else {
+                        continuation.resume(throwing: NSError(domain: "HuntXPhotos", code: -1, userInfo: [NSLocalizedDescriptionKey: "save_failed"]))
+                    }
+                })
+            }
+            return (200, "OK", [
+                "ok": true,
+                "local_id": createdId,
+                "localIdentifier": createdId,
+                "kind": "image",
+                "width": Int(image.size.width * image.scale),
+                "height": Int(image.size.height * image.scale)
+            ])
+        } catch {
+            return (500, "Internal Server Error", ["ok": false, "error": error.localizedDescription])
+        }
+    }
+
+    // MARK: - Video upload (streamed to temp file)
+
+    private static func videoFileExtension(queryItems: [String: String], contentType: String) -> String {
+        let allowed: Set<String> = ["mp4", "mov", "m4v"]
+        if let raw = queryItems["ext"]?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". ")),
+           allowed.contains(raw) {
+            return raw
+        }
+        if let name = queryItems["filename"] ?? queryItems["name"] {
+            let ext = (name as NSString).pathExtension.lowercased()
+            if allowed.contains(ext) {
+                return ext
+            }
+        }
+        if contentType.contains("quicktime") {
+            return "mov"
+        }
+        return "mp4"
+    }
+
+    /// Writes `chunk` to the temp file, then keeps receiving until `expected` bytes arrived.
+    private func receiveVideoBody(
+        connection: NWConnection,
+        handle: FileHandle,
+        tempURL: URL,
+        expected: Int,
+        received: Int,
+        chunk: Data,
+        isComplete: Bool
+    ) {
+        var receivedNow = received
+        if !chunk.isEmpty {
+            let remaining = expected - received
+            let toWrite = chunk.count > remaining ? chunk.subdata(in: 0..<max(0, remaining)) : chunk
+            do {
+                try handle.write(contentsOf: toWrite)
+            } catch {
+                try? handle.close()
+                try? FileManager.default.removeItem(at: tempURL)
+                self.sendJSON(connection: connection, status: 500, reason: "Internal Server Error", body: ["ok": false, "error": "temp_file_write_failed"])
+                return
+            }
+            receivedNow += toWrite.count
+        }
+
+        if receivedNow >= expected {
+            try? handle.close()
+            Task {
+                let (status, reason, payload) = await self.saveVideoToLibrary(fileURL: tempURL)
+                self.sendJSON(connection: connection, status: status, reason: reason, body: payload)
+            }
+            return
+        }
+
+        if isComplete {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: tempURL)
+            self.sendJSON(connection: connection, status: 400, reason: "Bad Request", body: ["ok": false, "error": "incomplete_body", "received": receivedNow, "expected": expected])
+            return
+        }
+
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
+            guard let self else {
+                try? handle.close()
+                try? FileManager.default.removeItem(at: tempURL)
+                connection.cancel()
+                return
+            }
+            if let error {
+                NSLog("[HuntXBridge] Video receive error: \(error.localizedDescription)")
+                try? handle.close()
+                try? FileManager.default.removeItem(at: tempURL)
+                connection.cancel()
+                return
+            }
+            self.receiveVideoBody(
+                connection: connection,
+                handle: handle,
+                tempURL: tempURL,
+                expected: expected,
+                received: receivedNow,
+                chunk: data ?? Data(),
+                isComplete: complete
+            )
+        }
+    }
+
+    private func requestPhotoAddAuthorization() async -> PHAuthorizationStatus {
+        var auth = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if auth == .notDetermined {
+            auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        }
+        return auth
+    }
+
+    private func saveVideoToLibrary(fileURL: URL) async -> (Int, String, [String: Any]) {
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let auth = await requestPhotoAddAuthorization()
+        guard auth == .authorized || auth == .limited else {
+            return (403, "Forbidden", ["ok": false, "error": "photos_permission_denied", "auth_status": auth.rawValue])
+        }
+        let size = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber)?.intValue ?? 0
+        guard size > 0 else {
+            return (400, "Bad Request", ["ok": false, "error": "empty_video"])
+        }
+        let idBox = HuntXCreatedAssetBox()
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                PHPhotoLibrary.shared().performChanges({
+                    if let req = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL) {
+                        idBox.value = req.placeholderForCreatedAsset?.localIdentifier ?? ""
+                    } else {
+                        idBox.unsupported = true
+                    }
+                }, completionHandler: { success, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else if success {
+                        continuation.resume(returning: ())
+                    } else {
+                        continuation.resume(throwing: NSError(domain: "HuntXPhotos", code: -1, userInfo: [NSLocalizedDescriptionKey: "save_failed"]))
+                    }
+                })
+            }
+            if idBox.unsupported || idBox.value.isEmpty {
+                return (400, "Bad Request", ["ok": false, "error": "invalid_video_data"])
+            }
+            return (200, "OK", [
+                "ok": true,
+                "local_id": idBox.value,
+                "localIdentifier": idBox.value,
+                "kind": "video",
+                "bytes": size
+            ])
+        } catch {
+            return (500, "Internal Server Error", ["ok": false, "error": error.localizedDescription])
+        }
+    }
+}
+
+/// Holder for the created asset id written inside the Photos change block.
+private final class HuntXCreatedAssetBox {
+    var value: String = ""
+    var unsupported: Bool = false
 }
