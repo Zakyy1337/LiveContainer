@@ -31,6 +31,12 @@ struct LCContainerEnvProfile: Equatable {
     var networkType: String        // "", "wifi", "lte", "5g"
     var maskLC: Bool
     var createdAt: Double
+    // HuntX 3.8.20: per-feature "off" switches. false = do not spoof, guest sees the real device value.
+    var spoofIDFV: Bool
+    var spoofBootTime: Bool
+    var spoofBattery: Bool
+    var spoofBrightness: Bool
+    var spoofVolume: Bool
 
     static let validAudioRoutes: Set<String> = ["", "speaker", "headphones", "bluetooth"]
     static let validNetworkTypes: Set<String> = ["", "wifi", "lte", "5g"]
@@ -45,7 +51,12 @@ struct LCContainerEnvProfile: Equatable {
         motionNoise: Bool = false,
         audioRoute: String = "",
         networkType: String = "",
-        maskLC: Bool = false
+        maskLC: Bool = false,
+        spoofIDFV: Bool = true,
+        spoofBootTime: Bool = true,
+        spoofBattery: Bool = true,
+        spoofBrightness: Bool = true,
+        spoofVolume: Bool = true
     ) -> LCContainerEnvProfile {
         let now = Date().timeIntervalSince1970
         let cleanExisting = existingIDFV?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -97,7 +108,12 @@ struct LCContainerEnvProfile: Equatable {
             audioRoute: validAudioRoutes.contains(cleanRoute) ? cleanRoute : "",
             networkType: validNetworkTypes.contains(cleanNet) ? cleanNet : "",
             maskLC: maskLC,
-            createdAt: now
+            createdAt: now,
+            spoofIDFV: spoofIDFV,
+            spoofBootTime: spoofBootTime,
+            spoofBattery: spoofBattery,
+            spoofBrightness: spoofBrightness,
+            spoofVolume: spoofVolume
         )
     }
 
@@ -123,7 +139,12 @@ struct LCContainerEnvProfile: Equatable {
         audioRoute: String,
         networkType: String,
         maskLC: Bool,
-        createdAt: Double
+        createdAt: Double,
+        spoofIDFV: Bool = true,
+        spoofBootTime: Bool = true,
+        spoofBattery: Bool = true,
+        spoofBrightness: Bool = true,
+        spoofVolume: Bool = true
     ) {
         self.idfv = idfv
         self.bootTimeEpoch = bootTimeEpoch
@@ -147,6 +168,11 @@ struct LCContainerEnvProfile: Equatable {
         self.networkType = networkType
         self.maskLC = maskLC
         self.createdAt = createdAt
+        self.spoofIDFV = spoofIDFV
+        self.spoofBootTime = spoofBootTime
+        self.spoofBattery = spoofBattery
+        self.spoofBrightness = spoofBrightness
+        self.spoofVolume = spoofVolume
     }
 
     init?(dict: [String: Any]) {
@@ -175,6 +201,11 @@ struct LCContainerEnvProfile: Equatable {
         let net = ((dict["networkType"] as? String) ?? "").lowercased()
         let mask = (dict["maskLC"] as? NSNumber)?.boolValue ?? false
         let created = (dict["createdAt"] as? NSNumber)?.doubleValue ?? now
+        let sIDFV = (dict["spoofIDFV"] as? NSNumber)?.boolValue ?? true
+        let sBoot = (dict["spoofBootTime"] as? NSNumber)?.boolValue ?? true
+        let sBattery = (dict["spoofBattery"] as? NSNumber)?.boolValue ?? true
+        let sBright = (dict["spoofBrightness"] as? NSNumber)?.boolValue ?? true
+        let sVolume = (dict["spoofVolume"] as? NSNumber)?.boolValue ?? true
 
         self.init(
             idfv: idfv,
@@ -198,7 +229,12 @@ struct LCContainerEnvProfile: Equatable {
             audioRoute: Self.validAudioRoutes.contains(route) ? route : "",
             networkType: Self.validNetworkTypes.contains(net) ? net : "",
             maskLC: mask,
-            createdAt: created
+            createdAt: created,
+            spoofIDFV: sIDFV,
+            spoofBootTime: sBoot,
+            spoofBattery: sBattery,
+            spoofBrightness: sBright,
+            spoofVolume: sVolume
         )
     }
 
@@ -225,7 +261,12 @@ struct LCContainerEnvProfile: Equatable {
             "audioRoute": audioRoute,
             "networkType": networkType,
             "maskLC": maskLC,
-            "createdAt": createdAt
+            "createdAt": createdAt,
+            "spoofIDFV": spoofIDFV,
+            "spoofBootTime": spoofBootTime,
+            "spoofBattery": spoofBattery,
+            "spoofBrightness": spoofBrightness,
+            "spoofVolume": spoofVolume
         ]
     }
 
@@ -253,7 +294,14 @@ struct LCContainerEnvProfile: Equatable {
             "audio_route": audioRoute,
             "network_type": networkType,
             "mask_lc": maskLC,
-            "created_at": Int64(createdAt)
+            "created_at": Int64(createdAt),
+            "battery_drift_per_hour": batteryDriftPerHour,
+            "motion_seed": Int64(motionSeed),
+            "spoof_idfv": spoofIDFV,
+            "spoof_boot_time": spoofBootTime,
+            "spoof_battery": spoofBattery,
+            "spoof_brightness": spoofBrightness,
+            "spoof_volume": spoofVolume
         ]
     }
 }
@@ -416,10 +464,14 @@ class LCContainer: NSObject, ObservableObject {
             motionNoise: prev?.motionNoise ?? false,
             audioRoute: preserveLocaleOverrides ? (prev?.audioRoute ?? "") : "",
             networkType: preserveLocaleOverrides ? (prev?.networkType ?? "") : "",
-            maskLC: prev?.maskLC ?? false
+            maskLC: prev?.maskLC ?? false,
+            spoofIDFV: prev?.spoofIDFV ?? true,
+            spoofBootTime: prev?.spoofBootTime ?? true,
+            spoofBattery: prev?.spoofBattery ?? true,
+            spoofBrightness: prev?.spoofBrightness ?? true,
+            spoofVolume: prev?.spoofVolume ?? true
         )
         envProfile = fresh
-        spoofIdentifierForVendor = true
         spoofedIdentifier = fresh.idfv
         let kcGroup = keychainGroupId >= 0 ? keychainGroupId : Int.random(in: 1..<SharedModel.keychainAccessGroupCount)
         makeLCContainerInfoPlist(appIdentifier: appIdentifier, keychainGroupId: kcGroup)
@@ -432,7 +484,8 @@ class LCContainer: NSObject, ObservableObject {
             envProfile = generated
         }
         if let profile = envProfile {
-            spoofIdentifierForVendor = true
+            // HuntX 3.8.20: spoof_idfv=false -> LCBootstrap must not install the IDFV hook either.
+            spoofIdentifierForVendor = profile.spoofIDFV
             spoofedIdentifier = profile.idfv
         }
         infoDict = [

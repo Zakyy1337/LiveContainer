@@ -361,11 +361,17 @@ final class HuntXControlServer {
             sendJSON(connection: connection, status: status, reason: reason, body: payload)
 
         case ("POST", "/slots/create"):
-            let rawCount = (json["count"] as? NSNumber)?.intValue ?? 1
-            let count = max(1, min(10, rawCount))
-            let prefix = (json["prefix"] as? String) ?? "TT_"
-            let (status, reason, payload) = await createSlots(count: count, prefix: prefix)
+            let (status, reason, payload) = await createSlots(json: json)
             sendJSON(connection: connection, status: status, reason: reason, body: payload)
+
+        case ("POST", "/slot/rename"):
+            let slotIndex = (json["slot"] as? NSNumber)?.intValue
+            let uuid = (json["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let (status, reason, payload) = await renameSlot(slotIndex: slotIndex, uuid: uuid, rawName: json["name"])
+            sendJSON(connection: connection, status: status, reason: reason, body: payload)
+
+        case ("GET", "/slot/env-schema"):
+            sendJSON(connection: connection, body: Self.envSchemaPayload())
 
         case ("POST", "/keyboard/dismiss"):
             await MainActor.run {
@@ -819,7 +825,77 @@ final class HuntXControlServer {
         }
     }
 
-    private func createSlots(count: Int, prefix: String) async -> (Int, String, [String: Any]) {
+    /// HuntX 3.8.20: validates a container display name (1...64 chars, no control chars / newlines).
+    private static func cleanSlotName(_ raw: Any?) -> String? {
+        // JSON numbers are accepted too: {"name": 5} == {"name": "5"}
+        if let n = raw as? NSNumber, !(raw is String) {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            return cleanSlotName(n.stringValue)
+        }
+        guard let str = raw as? String else { return nil }
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.count > 64 { return nil }
+        if trimmed.rangeOfCharacter(from: .controlCharacters) != nil || trimmed.rangeOfCharacter(from: .newlines) != nil { return nil }
+        return trimmed
+    }
+
+    private static func jsonBool(_ value: Any?) -> Bool? {
+        if let n = value as? NSNumber { return n.boolValue }
+        if let str = value as? String {
+            switch str.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "true", "1", "yes", "on": return true
+            case "false", "0", "no", "off": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    /// POST /slots/create {count, prefix, pad, name, names, start}
+    /// - legacy {count, prefix:"TT_"} -> TT_01, TT_02 ... (unchanged)
+    /// - pad:false -> no zero padding (TT_1); pad:false + prefix:"" -> plain numbers continuing after the largest numeric name
+    /// - name:"5" -> one slot named exactly "5"; names:["1","2"] -> exact names (count = names.count); start:N -> numbering begins at N
+    private func createSlots(json: [String: Any]) async -> (Int, String, [String: Any]) {
+        let pad = Self.jsonBool(json["pad"]) ?? true
+        var prefix = (json["prefix"] as? String) ?? "TT_"
+        var exactNames: [String]? = nil
+        var count = max(1, min(10, (json["count"] as? NSNumber)?.intValue ?? 1))
+
+        if let rawNames = json["names"] {
+            guard let arr = rawNames as? [Any], !arr.isEmpty, arr.count <= 10 else {
+                return (400, "Bad Request", ["ok": false, "error": "invalid_names"])
+            }
+            var cleaned: [String] = []
+            for item in arr {
+                guard let nm = Self.cleanSlotName(item) else {
+                    return (400, "Bad Request", ["ok": false, "error": "invalid_name"])
+                }
+                cleaned.append(nm)
+            }
+            exactNames = cleaned
+            count = cleaned.count
+        } else if let rawName = json["name"] {
+            guard let nm = Self.cleanSlotName(rawName) else {
+                return (400, "Bad Request", ["ok": false, "error": "invalid_name"])
+            }
+            if count == 1 {
+                exactNames = [nm]
+            } else if nm.allSatisfy({ $0.isNumber }), let startNum = Int(nm), startNum >= 0 {
+                exactNames = (0..<count).map { String(startNum + $0) }
+            } else {
+                prefix = nm
+            }
+        } else if let rawStart = json["start"] {
+            guard let startNum = (rawStart as? NSNumber)?.intValue, startNum >= 0 else {
+                return (400, "Bad Request", ["ok": false, "error": "invalid_start"])
+            }
+            let pfx = pad ? (prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "TT_" : prefix.trimmingCharacters(in: .whitespacesAndNewlines)) : prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            exactNames = (0..<count).map { pad ? String(format: "%@%02d", pfx, startNum + $0) : "\(pfx)\(startNum + $0)" }
+        }
+
+        let finalPrefix = prefix
+        let finalExact = exactNames
+        let finalCount = count
         return await MainActor.run {
             let store = HuntXStore.shared
             let sharedModel = DataManager.shared.model
@@ -834,19 +910,26 @@ final class HuntXControlServer {
                 return (404, "Not Found", ["ok": false, "error": "no_target_app"])
             }
             do {
+                var createdSlots: [[String: Any]] = []
                 let created = try store.batchCreateContainers(
                     for: appModel,
                     sharedModel: sharedModel,
-                    count: count,
-                    prefix: prefix,
+                    count: finalCount,
+                    prefix: finalPrefix,
                     isolateKeychain: true,
-                    spoofIDFV: true
+                    spoofIDFV: true,
+                    pad: pad,
+                    exactNames: finalExact,
+                    createdOut: { c in
+                        createdSlots.append(["uuid": c.folderName, "name": c.name])
+                    }
                 )
                 let total = store.buildSlots(from: sharedModel.apps).count
                 return (200, "OK", [
                     "ok": true,
                     "created": created,
-                    "slots_count": total
+                    "slots_count": total,
+                    "slots": createdSlots
                 ])
             } catch {
                 return (500, "Internal Server Error", [
@@ -857,13 +940,110 @@ final class HuntXControlServer {
         }
     }
 
+    /// POST /slot/rename {uuid|slot, name}: changes the container display name (LC list + LCContainerInfo.plist "name").
+    private func renameSlot(slotIndex: Int?, uuid: String?, rawName: Any?) async -> (Int, String, [String: Any]) {
+        guard (uuid != nil && !uuid!.isEmpty) || slotIndex != nil else {
+            return (400, "Bad Request", ["ok": false, "error": "missing_uuid_or_slot"])
+        }
+        guard let newName = Self.cleanSlotName(rawName) else {
+            return (400, "Bad Request", ["ok": false, "error": "invalid_name"])
+        }
+        guard let target = await resolveTargetSlot(slotIndex: slotIndex, uuid: uuid) else {
+            return (404, "Not Found", ["ok": false, "error": "slot_not_found"])
+        }
+        let result: [String: Any] = await MainActor.run {
+            let container = target.container
+            let oldName = container.name
+            container.name = newName
+            let kc = container.keychainGroupId
+            container.makeLCContainerInfoPlist(
+                appIdentifier: target.appModel.bundleIdentifier,
+                keychainGroupId: kc >= 0 ? kc : 0
+            )
+            container.reloadInfoPlist()
+            DataManager.shared.model.objectWillChange.send()
+            target.appModel.objectWillChange.send()
+            HuntXStore.shared.bumpRevision()
+            return [
+                "ok": true,
+                "uuid": container.folderName,
+                "label": target.formattedIndex,
+                "old_name": oldName,
+                "name": container.name
+            ]
+        }
+        return (200, "OK", result)
+    }
+
+    /// GET /slot/env-schema: describes every env parameter accepted by POST /slot/env so the panel can build toggles.
+    private static func envSchemaPayload() -> [String: Any] {
+        func p(_ key: String, _ type: String, _ def: Any, _ off: Any, _ desc: String,
+               values: [Any]? = nil, range: [Double]? = nil, aliases: [String]? = nil, group: String) -> [String: Any] {
+            var d: [String: Any] = [
+                "key": key,
+                "type": type,
+                "default": def,
+                "off_value": off,
+                "description": desc,
+                "group": group,
+                "applies_without_restart": false,
+                "applies": "next_guest_launch"
+            ]
+            if let values { d["values"] = values }
+            if let range { d["min"] = range[0]; d["max"] = range[1] }
+            if let aliases { d["aliases"] = aliases }
+            return d
+        }
+        let params: [[String: Any]] = [
+            p("mask_lc", "bool", false, false, "Hide LiveContainer traces (dyld images, embedded.mobileprovision, DYLD_INSERT_LIBRARIES).", group: "mask"),
+            p("motion_noise", "bool", false, false, "CoreMotion hand tremor synthesis.", group: "motion"),
+            p("motion_amplitude", "double", 1.0, NSNull(), "Tremor amplitude (0.3...2.5), used only when motion_noise=true.", range: [0.3, 2.5], group: "motion"),
+            p("motion_pitch_deg", "double", 45.0, NSNull(), "Hand-held pitch in degrees (20...75).", range: [20, 75], group: "motion"),
+            p("motion_roll_deg", "double", 0.0, NSNull(), "Hand-held roll in degrees (-20...20).", range: [-20, 20], group: "motion"),
+            p("motion_seed", "int", "random", NSNull(), "Tremor generator seed.", group: "motion"),
+            p("isolate_pasteboard", "bool", true, false, "Per-container pasteboard. false = shared system pasteboard.", group: "pasteboard"),
+            p("isolate_app_group", "bool", true, false, "App Group isolation of the container (isolateAppGroup).", aliases: ["isolate_keychain"], group: "keychain"),
+            p("spoof_idfv", "bool", true, false, "Spoof identifierForVendor. false = real IDFV.", group: "identity"),
+            p("idfv", "uuid", "random", NSNull(), "Spoofed IDFV value (UUID), used when spoof_idfv=true.", group: "identity"),
+            p("spoof_boot_time", "bool", true, false, "Spoof boot time and uptime. false = real values.", group: "boot"),
+            p("boot_time_epoch", "int", "random 1-14 days ago", 0, "Boot time, unix epoch. 0 = disable spoofing.", group: "boot"),
+            p("uptime_sec", "int", "computed", 0, "Write-only: boot_time_epoch = now - uptime_sec. 0 = disable spoofing.", group: "boot"),
+            p("spoof_battery", "bool", true, false, "Spoof battery level and state. false = real values.", group: "battery"),
+            p("battery_base_level", "double", "random 0.28-0.89", NSNull(), "Base battery level 0...1.", range: [0, 1], group: "battery"),
+            p("battery_state", "string", "unplugged|charging", NSNull(), "Battery state.", values: ["unplugged", "charging"], group: "battery"),
+            p("battery_drift_per_hour", "double", "random", NSNull(), "Battery level change per hour (-1...1).", range: [-1, 1], group: "battery"),
+            p("disk_free_offset_bytes", "int", "random +/-0.25-4 GB", 0, "Free disk space offset. 0 = real value.", group: "disk"),
+            p("spoof_brightness", "bool", true, false, "Spoof screen brightness. false = real value.", group: "display"),
+            p("brightness_base", "double", "random 0.35-0.82", NSNull(), "Base brightness 0.15...0.95.", range: [0.15, 0.95], group: "display"),
+            p("spoof_volume", "bool", true, false, "Spoof output volume. false = real value.", group: "audio"),
+            p("volume_base", "double", "random 0.22-0.76", NSNull(), "Base volume 0.10...0.90.", range: [0.10, 0.90], group: "audio"),
+            p("audio_route", "string", "", "", "Audio route.", values: ["", "speaker", "headphones", "bluetooth"], group: "audio"),
+            p("network_type", "string", "", "", "Network type.", values: ["", "wifi", "lte", "5g"], group: "network"),
+            p("timezone", "string", "", "", "Time zone identifier (e.g. Europe/Moscow). Empty = real.", group: "locale"),
+            p("locale", "string", "", "", "Locale (e.g. ru_RU). Empty = real.", group: "locale"),
+            p("language", "string", "", "", "Language (e.g. ru). Empty = real.", group: "locale"),
+            p("region", "string", "", "", "Region (e.g. RU). Empty = real.", group: "locale"),
+            p("regenerate", "bool", false, false, "Write-only: regenerate random profile values first.", group: "action"),
+            p("preserve_locale", "bool", true, false, "Write-only with regenerate: keep locale/language/region/timezone/audio/network.", group: "action")
+        ]
+        return [
+            "ok": true,
+            "version": "3.8.20",
+            "note": "Guest reads all parameters at container launch; changes apply from the next slot launch. POST /slot/env {uuid|slot, <key>: <value>, ...}; GET /slot/env?uuid=...",
+            "params": params
+        ]
+    }
+
     private func getSlotEnv(slotIndex: Int?, uuid: String?) async -> (Int, String, [String: Any]) {
         guard let target = await resolveTargetSlot(slotIndex: slotIndex, uuid: uuid) else {
             return (404, "Not Found", ["ok": false, "error": "slot_not_found"])
         }
         let envDict: [String: Any] = await MainActor.run {
             let profile = target.container.ensureEnvProfile(appIdentifier: target.appModel.bundleIdentifier)
-            return profile.toJSONDict()
+            var dict = profile.toJSONDict()
+            dict["isolate_app_group"] = target.container.isolateAppGroup
+            dict["isolate_keychain"] = target.container.isolateAppGroup
+            return dict
         }
         return (200, "OK", [
             "ok": true,
@@ -897,8 +1077,73 @@ final class HuntXControlServer {
             }
         }
 
-        let regenerate = (json["regenerate"] as? NSNumber)?.boolValue ?? false
-        let preserveLocale = (json["preserve_locale"] as? NSNumber)?.boolValue ?? true
+        // HuntX 3.8.20: numeric / boolean parameters (nil = not provided)
+        func num(_ key: String) -> Double? {
+            if let n = json[key] as? NSNumber { return n.doubleValue }
+            if let str = json[key] as? String { return Double(str.trimmingCharacters(in: .whitespaces)) }
+            return nil
+        }
+        func bad(_ error: String, _ key: String) -> (Int, String, [String: Any]) {
+            return (400, "Bad Request", ["ok": false, "error": error, "key": key])
+        }
+        let idfvValue: String? = {
+            guard let raw = json["idfv"] as? String else { return nil }
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+        if let idfvValue, UUID(uuidString: idfvValue) == nil {
+            let r = bad("invalid_idfv", "idfv"); return r
+        }
+        if json["idfv"] != nil && idfvValue == nil {
+            let r = bad("invalid_idfv", "idfv"); return r
+        }
+        let bootEpoch = num("boot_time_epoch")
+        let uptimeSec = num("uptime_sec")
+        if let bootEpoch, bootEpoch < 0 { let r = bad("invalid_boot_time_epoch", "boot_time_epoch"); return r }
+        if let uptimeSec, uptimeSec < 0 { let r = bad("invalid_uptime_sec", "uptime_sec"); return r }
+        let batteryLevel = num("battery_base_level")
+        if let batteryLevel, batteryLevel < 0 || batteryLevel > 1 { let r = bad("invalid_battery_base_level", "battery_base_level"); return r }
+        var batteryMode: Int? = nil
+        if let rawState = json["battery_state"] {
+            if let str = rawState as? String {
+                switch str.trimmingCharacters(in: .whitespaces).lowercased() {
+                case "charging", "full", "2": batteryMode = 2
+                case "unplugged", "1": batteryMode = 1
+                default: let r = bad("invalid_battery_state", "battery_state"); return r
+                }
+            } else if let n = rawState as? NSNumber, n.intValue == 1 || n.intValue == 2 {
+                batteryMode = n.intValue
+            } else {
+                let r = bad("invalid_battery_state", "battery_state"); return r
+            }
+        }
+        let batteryDrift = num("battery_drift_per_hour")
+        if let batteryDrift, abs(batteryDrift) > 1 { let r = bad("invalid_battery_drift_per_hour", "battery_drift_per_hour"); return r }
+        let diskOffset = num("disk_free_offset_bytes")
+        if let diskOffset, abs(diskOffset) > 1.0e15 { let r = bad("invalid_disk_free_offset_bytes", "disk_free_offset_bytes"); return r }
+        let motionAmp = num("motion_amplitude")
+        if let motionAmp, motionAmp < 0.3 || motionAmp > 2.5 { let r = bad("invalid_motion_amplitude", "motion_amplitude"); return r }
+        let motionPitch = num("motion_pitch_deg")
+        if let motionPitch, motionPitch < 20 || motionPitch > 75 { let r = bad("invalid_motion_pitch_deg", "motion_pitch_deg"); return r }
+        let motionRoll = num("motion_roll_deg")
+        if let motionRoll, motionRoll < -20 || motionRoll > 20 { let r = bad("invalid_motion_roll_deg", "motion_roll_deg"); return r }
+        let motionSeed = num("motion_seed")
+        if let motionSeed, motionSeed < 0 || motionSeed > Double(UInt32.max) { let r = bad("invalid_motion_seed", "motion_seed"); return r }
+        let brightness = num("brightness_base")
+        if let brightness, brightness < 0.15 || brightness > 0.95 { let r = bad("invalid_brightness_base", "brightness_base"); return r }
+        let volume = num("volume_base")
+        if let volume, volume < 0.10 || volume > 0.90 { let r = bad("invalid_volume_base", "volume_base"); return r }
+
+        let regenerate = Self.jsonBool(json["regenerate"]) ?? false
+        let preserveLocale = Self.jsonBool(json["preserve_locale"]) ?? true
+        let isoPBValue = Self.jsonBool(json["isolate_pasteboard"])
+        let motionNoiseValue = Self.jsonBool(json["motion_noise"])
+        let maskLCValue = Self.jsonBool(json["mask_lc"])
+        let spoofIDFVValue = Self.jsonBool(json["spoof_idfv"])
+        let spoofBootValue = Self.jsonBool(json["spoof_boot_time"])
+        let spoofBatteryValue = Self.jsonBool(json["spoof_battery"])
+        let spoofBrightnessValue = Self.jsonBool(json["spoof_brightness"])
+        let spoofVolumeValue = Self.jsonBool(json["spoof_volume"])
+        let isolateAppGroupValue = Self.jsonBool(json["isolate_app_group"]) ?? Self.jsonBool(json["isolate_keychain"])
 
         let envDict: [String: Any] = await MainActor.run {
             var profile: LCContainerEnvProfile
@@ -923,10 +1168,10 @@ final class HuntXControlServer {
             if let rawRegion = json["region"] as? String {
                 profile.region = rawRegion.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             }
-            if let isoPB = (json["isolate_pasteboard"] as? NSNumber)?.boolValue {
+            if let isoPB = isoPBValue {
                 profile.isolatePasteboard = isoPB
             }
-            if let mNoise = (json["motion_noise"] as? NSNumber)?.boolValue {
+            if let mNoise = motionNoiseValue {
                 profile.motionNoise = mNoise
             }
             if let rawRoute = json["audio_route"] as? String {
@@ -935,9 +1180,39 @@ final class HuntXControlServer {
             if let rawNet = json["network_type"] as? String {
                 profile.networkType = rawNet.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             }
-            if let mask = (json["mask_lc"] as? NSNumber)?.boolValue {
+            if let mask = maskLCValue {
                 profile.maskLC = mask
             }
+
+            // HuntX 3.8.20: identity / numeric parameters
+            if let idfvValue {
+                profile.idfv = idfvValue.uppercased()
+            }
+            let nowEpoch = Date().timeIntervalSince1970
+            if let bootEpoch {
+                profile.bootTimeEpoch = bootEpoch
+                // 0 = off; a positive value turns spoofing back on unless spoof_boot_time is sent explicitly
+                if bootEpoch == 0 { profile.spoofBootTime = false } else if spoofBootValue == nil { profile.spoofBootTime = true }
+            } else if let uptimeSec {
+                profile.bootTimeEpoch = uptimeSec == 0 ? 0 : nowEpoch - uptimeSec
+                if uptimeSec == 0 { profile.spoofBootTime = false } else if spoofBootValue == nil { profile.spoofBootTime = true }
+            }
+            if let batteryLevel { profile.batteryBaseLevel = batteryLevel }
+            if let batteryMode { profile.batteryStateMode = batteryMode }
+            if let batteryDrift { profile.batteryDriftPerHour = batteryDrift }
+            if let diskOffset { profile.diskFreeOffsetBytes = Int64(diskOffset) }
+            if let motionAmp { profile.motionAmplitude = motionAmp }
+            if let motionPitch { profile.motionPitchDeg = motionPitch }
+            if let motionRoll { profile.motionRollDeg = motionRoll }
+            if let motionSeed { profile.motionSeed = UInt32(motionSeed) }
+            if let brightness { profile.brightnessBase = brightness }
+            if let volume { profile.volumeBase = volume }
+            if let spoofIDFVValue { profile.spoofIDFV = spoofIDFVValue }
+            if let spoofBootValue { profile.spoofBootTime = spoofBootValue }
+            if let spoofBatteryValue { profile.spoofBattery = spoofBatteryValue }
+            if let spoofBrightnessValue { profile.spoofBrightness = spoofBrightnessValue }
+            if let spoofVolumeValue { profile.spoofVolume = spoofVolumeValue }
+            if let isolateAppGroupValue { target.container.isolateAppGroup = isolateAppGroupValue }
 
             target.container.envProfile = profile
             target.container.makeLCContainerInfoPlist(
@@ -946,7 +1221,10 @@ final class HuntXControlServer {
             )
             DataManager.shared.model.objectWillChange.send()
             HuntXStore.shared.bumpRevision()
-            return profile.toJSONDict()
+            var dict = profile.toJSONDict()
+            dict["isolate_app_group"] = target.container.isolateAppGroup
+            dict["isolate_keychain"] = target.container.isolateAppGroup
+            return dict
         }
 
         return (200, "OK", [

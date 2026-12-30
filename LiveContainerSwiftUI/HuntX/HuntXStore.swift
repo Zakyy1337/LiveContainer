@@ -254,10 +254,15 @@ final class HuntXStore: ObservableObject {
         count: Int,
         prefix: String,
         isolateKeychain: Bool,
-        spoofIDFV: Bool
+        spoofIDFV: Bool,
+        pad: Bool = true,
+        exactNames: [String]? = nil,
+        createdOut: ((LCContainer) -> Void)? = nil
     ) throws -> Int {
         let safeCount = max(1, min(50, count))
-        let cleanPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "TT_" : prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        // HuntX 3.8.20: pad=false -> no two-digit padding ("TT_1"); pad=false with empty prefix -> plain numbers "1", "2", ...
+        let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrefix = trimmedPrefix.isEmpty ? (pad ? "TT_" : "") : trimmedPrefix
 
         let fm = FileManager.default
         let baseDataPath = appModel.uiIsShared ? LCPath.lcGroupDataPath : LCPath.dataPath
@@ -268,7 +273,11 @@ final class HuntXStore: ObservableObject {
         // Determine starting number for prefix
         var maxNumber = 0
         for existing in appModel.uiContainers {
-            if existing.name.hasPrefix(cleanPrefix) {
+            if cleanPrefix.isEmpty {
+                if let num = Int(existing.name.trimmingCharacters(in: .whitespaces)), num > 0 {
+                    maxNumber = max(maxNumber, num)
+                }
+            } else if existing.name.hasPrefix(cleanPrefix) {
                 let suffix = String(existing.name.dropFirst(cleanPrefix.count))
                 if let num = Int(suffix) {
                     maxNumber = max(maxNumber, num)
@@ -292,7 +301,14 @@ final class HuntXStore: ObservableObject {
             try fm.createDirectory(at: dest, withIntermediateDirectories: true)
 
             let slotNumber = maxNumber + i
-            let displayName = String(format: "%@%02d", cleanPrefix, slotNumber)
+            let displayName: String
+            if let exactNames, i - 1 < exactNames.count {
+                displayName = exactNames[i - 1]
+            } else if pad {
+                displayName = String(format: "%@%02d", cleanPrefix, slotNumber)
+            } else {
+                displayName = "\(cleanPrefix)\(slotNumber)"
+            }
 
             let newContainer = LCContainer(folderName: folderUUID, name: displayName, isShared: appModel.uiIsShared)
             newContainer.isolateAppGroup = isolateKeychain
@@ -321,6 +337,7 @@ final class HuntXStore: ObservableObject {
             }
 
             newContainer.makeLCContainerInfoPlist(appIdentifier: bundleId, keychainGroupId: keychainGroupId)
+            createdOut?(newContainer)
             created += 1
         }
 

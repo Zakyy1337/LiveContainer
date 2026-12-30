@@ -48,6 +48,9 @@ static double gVolumePhase = 0.0;
 
 static NSString *gAudioRouteOverride = nil;     // "", "speaker", "headphones", "bluetooth"
 static NSString *gNetworkTypeOverride = nil;    // "", "wifi", "lte", "5g"
+// HuntX 3.8.20: spoofBrightness/spoofVolume=false -> return the real values.
+static BOOL gSpoofBrightness = YES;
+static BOOL gSpoofVolume = YES;
 
 static const void *kPortOverrideTypeKey = &kPortOverrideTypeKey;
 static const void *kPortOverrideNameKey = &kPortOverrideNameKey;
@@ -76,6 +79,9 @@ static void mask_swizzle_inst(Class cls, SEL origSel, SEL swizSel) {
 @implementation UIScreen (HuntXEnvMedia)
 
 - (CGFloat)huntx_env_brightness {
+    if (!gSpoofBrightness) {
+        return [self huntx_env_brightness];
+    }
     double elapsed = CFAbsoluteTimeGetCurrent() - gMediaT0;
     double val = gBrightnessBase + 0.03 * sin(elapsed / 240.0 + gBrightnessPhase);
     if (val < 0.15) val = 0.15;
@@ -88,6 +94,9 @@ static void mask_swizzle_inst(Class cls, SEL origSel, SEL swizSel) {
 @implementation AVAudioSession (HuntXEnvMedia)
 
 - (float)huntx_env_outputVolume {
+    if (!gSpoofVolume) {
+        return [self huntx_env_outputVolume];
+    }
     double elapsed = CFAbsoluteTimeGetCurrent() - gMediaT0;
     double val = gVolumeBase + 0.02 * sin(elapsed / 300.0 + gVolumePhase);
     if (val < 0.10) val = 0.10;
@@ -394,6 +403,8 @@ void EnvProfileMediaNetHooksInit(NSDictionary *profile) {
         gMediaT0 = CFAbsoluteTimeGetCurrent();
 
         // Screen brightness (read-only)
+        gSpoofBrightness = [profile[@"spoofBrightness"] isKindOfClass:[NSNumber class]] ? [profile[@"spoofBrightness"] boolValue] : YES;
+        gSpoofVolume = [profile[@"spoofVolume"] isKindOfClass:[NSNumber class]] ? [profile[@"spoofVolume"] boolValue] : YES;
         double bBase = [profile[@"brightnessBase"] isKindOfClass:[NSNumber class]]
             ? [profile[@"brightnessBase"] doubleValue] : 0.58;
         if (bBase < 0.15 || bBase > 0.95) bBase = 0.58;

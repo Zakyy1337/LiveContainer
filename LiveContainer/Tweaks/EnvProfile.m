@@ -24,6 +24,8 @@
 // MARK: - Profile State (immutable after init)
 
 static NSUUID *gSpoofedIDFV = nil;
+// HuntX 3.8.20: spoof_battery=false -> battery hooks return the real device values.
+static BOOL gSpoofBattery = YES;
 
 static double gBootTimeEpoch = 0.0;
 static int32_t gBootTimeUsec = 0;
@@ -189,7 +191,7 @@ static CFArrayRef hook_CFLocaleCopyPreferredLanguages(void) {
 }
 
 - (float)huntx_env_batteryLevel {
-    if (!self.isBatteryMonitoringEnabled) {
+    if (!gSpoofBattery || !self.isBatteryMonitoringEnabled) {
         return [self huntx_env_batteryLevel];
     }
     double elapsedHours = (CFAbsoluteTimeGetCurrent() - gSessionStartCFAbs) / 3600.0;
@@ -201,7 +203,7 @@ static CFArrayRef hook_CFLocaleCopyPreferredLanguages(void) {
 }
 
 - (UIDeviceBatteryState)huntx_env_batteryState {
-    if (!self.isBatteryMonitoringEnabled) {
+    if (!gSpoofBattery || !self.isBatteryMonitoringEnabled) {
         return [self huntx_env_batteryState];
     }
     return (UIDeviceBatteryState)gBatteryStateMode;
@@ -452,12 +454,13 @@ void EnvProfileGuestHooksInit(NSString *containerInfoPath, NSString *containerUU
             }
         }
 
-        // 1. IDFV
+        // 1. IDFV (spoofIDFV=false -> real identifierForVendor)
+        BOOL spoofIDFV = [profile[@"spoofIDFV"] isKindOfClass:[NSNumber class]] ? [profile[@"spoofIDFV"] boolValue] : YES;
         NSString *idfvStr = [profile[@"idfv"] isKindOfClass:[NSString class]] ? profile[@"idfv"] : nil;
         if (idfvStr.length == 0 && [infoDict[@"spoofedIdentifierForVendor"] isKindOfClass:[NSString class]]) {
             idfvStr = infoDict[@"spoofedIdentifierForVendor"];
         }
-        if (idfvStr.length > 0) {
+        if (spoofIDFV && idfvStr.length > 0) {
             NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:idfvStr];
             if (uuid) {
                 gSpoofedIDFV = uuid;
@@ -467,8 +470,10 @@ void EnvProfileGuestHooksInit(NSString *containerInfoPath, NSString *containerUU
         }
 
         // 2. Boot time & uptime
+        // spoofBootTime=false -> real kern.boottime / systemUptime
+        BOOL spoofBoot = [profile[@"spoofBootTime"] isKindOfClass:[NSNumber class]] ? [profile[@"spoofBootTime"] boolValue] : YES;
         NSNumber *bootNum = [profile[@"bootTimeEpoch"] isKindOfClass:[NSNumber class]] ? profile[@"bootTimeEpoch"] : nil;
-        if (bootNum && bootNum.doubleValue > 0.0) {
+        if (spoofBoot && bootNum && bootNum.doubleValue > 0.0) {
             gBootTimeEpoch = bootNum.doubleValue;
             // Deterministic microsecond component from fractional part
             double frac = gBootTimeEpoch - floor(gBootTimeEpoch);
@@ -489,7 +494,8 @@ void EnvProfileGuestHooksInit(NSString *containerInfoPath, NSString *containerUU
             }
         }
 
-        // 3. Battery
+        // 3. Battery (spoofBattery=false -> hooks installed but pass through real values)
+        gSpoofBattery = [profile[@"spoofBattery"] isKindOfClass:[NSNumber class]] ? [profile[@"spoofBattery"] boolValue] : YES;
         gSessionStartCFAbs = CFAbsoluteTimeGetCurrent();
         double baseLevel = [profile[@"batteryBaseLevel"] isKindOfClass:[NSNumber class]]
             ? [profile[@"batteryBaseLevel"] doubleValue] : 0.64;
