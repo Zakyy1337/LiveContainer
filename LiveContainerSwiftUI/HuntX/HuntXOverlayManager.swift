@@ -52,6 +52,16 @@ import UIKit
         onTriggerNextSlot = onNext
         pendingNextLaunch = false
         exitedReasons.removeValue(forKey: slot.container.folderName)
+        launchErrors.removeValue(forKey: slot.container.folderName)
+        if lastLaunchErrorUUID == nil || lastLaunchErrorUUID == slot.container.folderName {
+            lastLaunchError = nil
+            lastLaunchErrorUUID = nil
+        }
+        let savedUUID = UserDefaults.standard.string(forKey: "HXLastLaunchErrorUUID")
+        if savedUUID == nil || savedUUID == slot.container.folderName {
+            UserDefaults.standard.removeObject(forKey: "HXLastLaunchError")
+            UserDefaults.standard.removeObject(forKey: "HXLastLaunchErrorUUID")
+        }
     }
 
     @objc public func registerWindow(dataUUID: String, closeHandler: @escaping () -> Void) {
@@ -109,6 +119,84 @@ import UIKit
         }
     }
 
+    // HuntX 3.8.20: launch errors survive window removal / re-registration so /status keeps guest_exit_reason.
+    private var launchErrors: [String: String] = [:]
+    private var lastLaunchError: String?
+    private var lastLaunchErrorUUID: String?
+
+    /// Default true: guest launch errors are logged and reported to the bridge instead of showing an alert.
+    @objc public static func suppressLaunchErrorAlert() -> Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: "HXSuppressLaunchErrorAlert") != nil else { return true }
+        return defaults.bool(forKey: "HXSuppressLaunchErrorAlert")
+    }
+
+    static func formatLaunchError(_ message: String) -> String {
+        let collapsed = message
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = collapsed.lowercased()
+        let kind: String
+        if lower.contains("dlopen") || lower.contains("library not loaded") || lower.contains("vm_allocate") {
+            kind = "dlopen"
+        } else if lower.contains("liveprocess") || lower.contains("child process") {
+            kind = "liveprocess"
+        } else {
+            kind = "guest"
+        }
+        let short = collapsed.count > 180 ? String(collapsed.prefix(180)) + "…" : collapsed
+        return "launch_error:\(kind): \(short)"
+    }
+
+    private func onMain(_ block: () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.sync(execute: block)
+        }
+    }
+
+    /// Stores a guest launch error (full text goes to the log, compact code to the bridge status).
+    @objc public func recordLaunchError(dataUUID: String?, message: String) {
+        onMain { [self] in
+            let code = Self.formatLaunchError(message)
+            NSLog("[HuntX] guest launch error uuid=%@: %@", dataUUID ?? "-", message)
+            if let dataUUID, !dataUUID.isEmpty {
+                self.launchErrors[dataUUID] = code
+            }
+            self.lastLaunchError = code
+            self.lastLaunchErrorUUID = (dataUUID?.isEmpty == false) ? dataUUID : nil
+            UserDefaults.standard.set(code, forKey: "HXLastLaunchError")
+            if let dataUUID, !dataUUID.isEmpty {
+                UserDefaults.standard.set(dataUUID, forKey: "HXLastLaunchErrorUUID")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "HXLastLaunchErrorUUID")
+            }
+        }
+    }
+
+    /// Called when a new guest launch starts, so a previous launch error is not reported again.
+    @objc public func clearLaunchError(dataUUID: String?) {
+        onMain { [self] in
+            if let dataUUID, !dataUUID.isEmpty {
+                self.launchErrors.removeValue(forKey: dataUUID)
+                if self.lastLaunchErrorUUID == nil || self.lastLaunchErrorUUID == dataUUID {
+                    self.lastLaunchError = nil
+                    self.lastLaunchErrorUUID = nil
+                }
+            } else {
+                self.launchErrors.removeAll()
+                self.lastLaunchError = nil
+                self.lastLaunchErrorUUID = nil
+            }
+            let savedUUID = UserDefaults.standard.string(forKey: "HXLastLaunchErrorUUID")
+            if dataUUID == nil || dataUUID?.isEmpty == true || savedUUID == nil || savedUUID == dataUUID {
+                UserDefaults.standard.removeObject(forKey: "HXLastLaunchError")
+                UserDefaults.standard.removeObject(forKey: "HXLastLaunchErrorUUID")
+            }
+        }
+    }
+
     @objc public func markGuestExited(dataUUID: String, reason: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -130,7 +218,33 @@ import UIKit
     }
 
     func guestExitReason(for uuid: String) -> String? {
-        return exitedReasons[uuid]
+        // A recorded launch error is more specific than the raw/generic exit reason.
+        if let launch = launchErrors[uuid] {
+            return launch
+        }
+        if let reason = exitedReasons[uuid] {
+            if reason == "app_terminated", let launch = launchError(for: uuid) {
+                return launch
+            }
+            return reason
+        }
+        return launchError(for: uuid)
+    }
+
+    private func launchError(for uuid: String) -> String? {
+        if let reason = launchErrors[uuid] {
+            return reason
+        }
+        if let lastLaunchError, lastLaunchErrorUUID == nil || lastLaunchErrorUUID == uuid {
+            return lastLaunchError
+        }
+        if let saved = UserDefaults.standard.string(forKey: "HXLastLaunchError") {
+            let savedUUID = UserDefaults.standard.string(forKey: "HXLastLaunchErrorUUID")
+            if savedUUID == nil || savedUUID == uuid {
+                return saved
+            }
+        }
+        return nil
     }
 
     func currentScaleRatio() -> CGFloat {

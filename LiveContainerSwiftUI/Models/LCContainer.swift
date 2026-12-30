@@ -42,10 +42,10 @@ struct LCContainerEnvProfile: Equatable {
         language: String = "",
         region: String = "",
         isolatePasteboard: Bool = true,
-        motionNoise: Bool = true,
+        motionNoise: Bool = false,
         audioRoute: String = "",
         networkType: String = "",
-        maskLC: Bool = true
+        maskLC: Bool = false
     ) -> LCContainerEnvProfile {
         let now = Date().timeIntervalSince1970
         let cleanExisting = existingIDFV?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -164,7 +164,7 @@ struct LCContainerEnvProfile: Equatable {
         let lang = (dict["language"] as? String) ?? ""
         let reg = (dict["region"] as? String) ?? ""
         let isoPB = (dict["isolatePasteboard"] as? NSNumber)?.boolValue ?? true
-        let mNoise = (dict["motionNoise"] as? NSNumber)?.boolValue ?? true
+        let mNoise = (dict["motionNoise"] as? NSNumber)?.boolValue ?? false
         let mSeed = (dict["motionSeed"] as? NSNumber)?.uint32Value ?? UInt32.random(in: 1...UInt32.max)
         let mAmp = (dict["motionAmplitude"] as? NSNumber)?.doubleValue ?? 1.0
         let mPitch = (dict["motionPitchDeg"] as? NSNumber)?.doubleValue ?? 45.0
@@ -173,7 +173,7 @@ struct LCContainerEnvProfile: Equatable {
         let vol = (dict["volumeBase"] as? NSNumber)?.doubleValue ?? 0.45
         let route = ((dict["audioRoute"] as? String) ?? "").lowercased()
         let net = ((dict["networkType"] as? String) ?? "").lowercased()
-        let mask = (dict["maskLC"] as? NSNumber)?.boolValue ?? true
+        let mask = (dict["maskLC"] as? NSNumber)?.boolValue ?? false
         let created = (dict["createdAt"] as? NSNumber)?.doubleValue ?? now
 
         self.init(
@@ -413,10 +413,10 @@ class LCContainer: NSObject, ObservableObject {
             language: preserveLocaleOverrides ? (prev?.language ?? "") : "",
             region: preserveLocaleOverrides ? (prev?.region ?? "") : "",
             isolatePasteboard: prev?.isolatePasteboard ?? true,
-            motionNoise: prev?.motionNoise ?? true,
+            motionNoise: prev?.motionNoise ?? false,
             audioRoute: preserveLocaleOverrides ? (prev?.audioRoute ?? "") : "",
             networkType: preserveLocaleOverrides ? (prev?.networkType ?? "") : "",
-            maskLC: prev?.maskLC ?? true
+            maskLC: prev?.maskLC ?? false
         )
         envProfile = fresh
         spoofIdentifierForVendor = true

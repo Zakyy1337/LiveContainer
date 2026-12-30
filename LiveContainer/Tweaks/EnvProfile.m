@@ -411,7 +411,7 @@ static NSDictionary *env_generate_default_profile(NSString * _Nullable existingI
         @"language": @"",
         @"region": @"",
         @"isolatePasteboard": @(YES),
-        @"motionNoise": @(YES),
+        @"motionNoise": @(NO),
         @"motionSeed": @(arc4random()),
         @"motionAmplitude": @(0.75 + env_random_unit() * 0.60),
         @"motionPitchDeg": @(32.0 + env_random_unit() * 26.0),
@@ -420,7 +420,7 @@ static NSDictionary *env_generate_default_profile(NSString * _Nullable existingI
         @"volumeBase": @(0.22 + env_random_unit() * 0.54),
         @"audioRoute": @"",
         @"networkType": @"",
-        @"maskLC": @(YES),
+        @"maskLC": @(NO),
         @"createdAt": @(now)
     };
 }

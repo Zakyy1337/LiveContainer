@@ -775,6 +775,10 @@ int LiveContainerMain(int argc, char *argv[]) {
 
     NSString *selectedApp = [lcUserDefaults stringForKey:@"selected"];
     NSString *selectedContainer = [lcUserDefaults stringForKey:@"selectedContainer"];
+    if (selectedApp && selectedContainer && !isLiveProcess) {
+        // HuntX 3.8.20: keep the container id so a saved launch error can be attributed after restart.
+        [lcUserDefaults setObject:selectedContainer forKey:@"HXLastLaunchErrorContainer"];
+    }
     NSString *launchUrl = nil;
     do {
         if(selectedApp) {

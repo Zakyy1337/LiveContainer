@@ -147,6 +147,13 @@ struct MultitaskAppWindow: View {
                     DispatchQueue.main.async {
                         if error == nil {
                             self.pid = Int(pid)
+                        } else if HuntXOverlayManager.suppressLaunchErrorAlert() {
+                            // HuntX 3.8.20: separate-scene multitask mode shows the error text in the window; suppress it too.
+                            HuntXOverlayManager.shared.recordLaunchError(dataUUID: appInfo?.dataUUID, message: error?.localizedDescription ?? "init_error")
+                            if let uuid = appInfo?.dataUUID {
+                                HuntXOverlayManager.shared.markGuestExited(dataUUID: uuid, reason: error?.localizedDescription ?? "init_error")
+                            }
+                            self.requestSceneDestruction(isManual: true)
                         } else {
                             self.errorMessage = error?.localizedDescription
                         }

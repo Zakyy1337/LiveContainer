@@ -441,7 +441,7 @@ void EnvProfileMediaNetHooksInit(NSDictionary *profile) {
         // Remember maskLC preference for post-bootstrap phase
         gMaskLCEnabled = [profile[@"maskLC"] isKindOfClass:[NSNumber class]]
             ? [profile[@"maskLC"] boolValue]
-            : YES;
+            : NO;
     });
 }
 

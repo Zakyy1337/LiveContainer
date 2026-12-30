@@ -380,6 +380,37 @@
 - (void)appSceneVC:(AppSceneViewController*)vc didInitializeWithError:(NSError *)error {
     dispatch_async(dispatch_get_main_queue(), ^{
         if(error) {
+            NSString *message = error.localizedDescription ?: @"init_error";
+            if ([HuntXOverlayManager suppressLaunchErrorAlert]) {
+                // HuntX 3.8.20: no alert. Log the full text, report it to the bridge, close the dead window.
+                [HuntXOverlayManager.shared recordLaunchErrorWithDataUUID:self.dataUUID message:message];
+                if (self.dataUUID) {
+                    [HuntXOverlayManager.shared markGuestExitedWithDataUUID:self.dataUUID reason:(error.localizedDescription ?: @"init_error")];
+                }
+                // Treat as manual close so the "app terminated" screen is not shown.
+                self.isAppTerminationRequested = true;
+                self.view.hidden = YES;
+                [vc appTerminationCleanUp];
+                __weak typeof(self) weakSelf = self;
+                // registerWindow is dispatched asynchronously from init; close after it ran,
+                // otherwise it would re-register the removed window.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    typeof(self) strongSelf = weakSelf;
+                    if (!strongSelf || !strongSelf.view.superview) {
+                        return;
+                    }
+                    strongSelf.isAppTerminationRequested = true;
+                    [strongSelf closeWindow];
+                    // closeWindow on a still-running process only terminates it; make sure the window goes away.
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        typeof(self) again = weakSelf;
+                        if (again && again.view.superview) {
+                            [again appSceneVCAppDidExit:again.appSceneVC];
+                        }
+                    });
+                });
+                return;
+            }
             if (self.dataUUID) {
                 [HuntXOverlayManager.shared markGuestExitedWithDataUUID:self.dataUUID reason:(error.localizedDescription ?: @"init_error")];
             }

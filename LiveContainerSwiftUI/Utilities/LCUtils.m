@@ -69,6 +69,8 @@
     
     [lcUserDefaults removeObjectForKey:@"selected"];
     [lcUserDefaults removeObjectForKey:@"selectedContainer"];
+    // HuntX 3.8.20: a new launch supersedes the previous launch error of this container.
+    [HuntXOverlayManager.shared clearLaunchErrorWithDataUUID:dataUUID];
     
     dispatch_async(dispatch_get_main_queue(), ^{
         if (@available(iOS 16.1, *)) {

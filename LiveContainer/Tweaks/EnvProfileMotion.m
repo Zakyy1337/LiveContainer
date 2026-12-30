@@ -394,7 +394,7 @@ void EnvProfileMotionHooksInit(NSDictionary *profile) {
     dispatch_once(&onceToken, ^{
         BOOL enabled = [profile[@"motionNoise"] isKindOfClass:[NSNumber class]]
             ? [profile[@"motionNoise"] boolValue]
-            : YES;
+            : NO;
         if (!enabled) {
             gMotionEnabled = NO;
             return;

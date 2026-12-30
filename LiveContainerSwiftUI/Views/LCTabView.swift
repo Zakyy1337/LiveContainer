@@ -190,6 +190,7 @@ struct LCTabView: View {
     
     func checkLastLaunchError() {
         var errorStr = UserDefaults.standard.string(forKey: "error")
+        let savedGuestError = errorStr != nil
         
         if errorStr == nil && UserDefaults.standard.bool(forKey: "SigningInProgress") {
             errorStr = "lc.signer.crashDuringSignErr".loc
@@ -200,6 +201,11 @@ struct LCTabView: View {
             return
         }
         UserDefaults.standard.removeObject(forKey: "error")
+        if savedGuestError && HuntXOverlayManager.suppressLaunchErrorAlert() {
+            // HuntX 3.8.20: saved guest launch error from the previous (non-multitask) run: log + bridge status, no sheet.
+            HuntXOverlayManager.shared.recordLaunchError(dataUUID: UserDefaults.standard.string(forKey: "HXLastLaunchErrorContainer"), message: errorStr)
+            return
+        }
         errorInfo = errorStr
         crashReportShow = true
     }

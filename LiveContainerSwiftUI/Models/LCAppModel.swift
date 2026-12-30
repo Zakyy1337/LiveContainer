@@ -388,6 +388,8 @@ public class LCAppModel: NSObject, ObservableObject {
                 let fileURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("preloadLibraries.txt")
                 try fileContents?.write(to: fileURL)
             }
+            // HuntX 3.8.20: a new launch supersedes the previous launch error of this container.
+            HuntXOverlayManager.shared.clearLaunchError(dataUUID: uiSelectedContainer?.folderName ?? containerFolderName)
             LCSharedUtils.launchToGuestApp(withClassicMode: classicMode)
         }
         
