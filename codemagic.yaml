@@ -21,14 +21,20 @@ workflows:
           brew install wget ldid || true
       - name: Archive LiveContainer
         script: |
-          set -eo pipefail
-          xcodebuild archive \
+          set -o pipefail
+          if ! xcodebuild archive \
             -archivePath "$archive_path" \
             -scheme "$scheme" \
             -project "LiveContainer.xcodeproj" \
             -sdk iphoneos \
             -arch arm64 \
-            -configuration Release
+            -configuration Release 2>&1 | tee xcodebuild.log > /dev/null; then
+            echo "================ HUNTX: BUILD ERRORS ================"
+            grep -nE "(error|fatal error): |Stack dump|Please submit a bug report" -A4 xcodebuild.log | grep -v "^--$" | head -200 || true
+            echo "================ FAILED COMMANDS ================"
+            grep -n -A6 "The following build commands failed" xcodebuild.log || true
+            exit 1
+          fi
       - name: Package IPA
         script: |
           set -eo pipefail
@@ -36,6 +42,7 @@ workflows:
           cp "$scheme.ipa" "HuntXContainer.ipa"
           ls -lh *.ipa
     artifacts:
+      - xcodebuild.log
       - HuntXContainer.ipa
       - LiveContainer.ipa
       - LiveContainer+SideStore.ipa
