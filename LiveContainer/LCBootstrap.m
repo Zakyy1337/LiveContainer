@@ -617,7 +617,23 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, NSSetUncaughtExceptionHandler, hook_do_nothing, nil);
     
     BOOL hookDlopen = !isSideStore && !isSharedBundle && LCSharedUtils.certificatePassword && isLiveProcess;
-    DyldHooksInit([guestAppInfo[@"hideLiveContainer"] boolValue], hookDlopen, [guestAppInfo[@"spoofSDKVersion"] unsignedIntValue]);
+    // HuntX 3.8.20: per-slot overrides from envProfile (absent = use the app setting).
+    BOOL hxHideLC = [guestAppInfo[@"hideLiveContainer"] boolValue];
+    uint32_t hxSpoofSDK = [guestAppInfo[@"spoofSDKVersion"] unsignedIntValue];
+    {
+        NSDictionary *hxEnv = [guestContainerInfo[@"envProfile"] isKindOfClass:[NSDictionary class]] ? guestContainerInfo[@"envProfile"] : nil;
+        if ([hxEnv[@"hideLiveContainer"] isKindOfClass:[NSNumber class]]) {
+            hxHideLC = [hxEnv[@"hideLiveContainer"] boolValue];
+        }
+        if ([hxEnv[@"spoofSDKVersion"] isKindOfClass:[NSNumber class]]) {
+            if (![hxEnv[@"spoofSDKVersion"] boolValue]) {
+                hxSpoofSDK = 0;
+            } else if (hxSpoofSDK == 0) {
+                hxSpoofSDK = 1;
+            }
+        }
+    }
+    DyldHooksInit(hxHideLC, hookDlopen, hxSpoofSDK);
     
     if([guestContainerInfo[@"spoofIdentifierForVendor"] boolValue]) {
         NSString* idForVendorStr = guestContainerInfo[@"spoofedIdentifierForVendor"];
@@ -695,7 +711,12 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     
     if([guestAppInfo[@"dontInjectTweakLoader"] boolValue] && ![guestAppInfo[@"dontLoadTweakLoader"] boolValue]) {
         tweakLoaderLoaded = true;
-        if([guestAppInfo[@"hideLiveContainer"] boolValue]) {
+        BOOL hxHideLC2 = [guestAppInfo[@"hideLiveContainer"] boolValue];
+        NSDictionary *hxEnv2 = [guestContainerInfo[@"envProfile"] isKindOfClass:[NSDictionary class]] ? guestContainerInfo[@"envProfile"] : nil;
+        if ([hxEnv2[@"hideLiveContainer"] isKindOfClass:[NSNumber class]]) {
+            hxHideLC2 = [hxEnv2[@"hideLiveContainer"] boolValue];
+        }
+        if(hxHideLC2) {
             dlopen([lcMainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/TweakLoader.dylib"].UTF8String, RTLD_LAZY|RTLD_GLOBAL);
         } else {
             dlopen("@loader_path/../TweakLoader.dylib", RTLD_LAZY|RTLD_GLOBAL);

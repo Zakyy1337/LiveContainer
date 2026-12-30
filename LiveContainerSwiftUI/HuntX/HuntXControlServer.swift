@@ -829,7 +829,9 @@ final class HuntXControlServer {
     private static func cleanSlotName(_ raw: Any?) -> String? {
         // JSON numbers are accepted too: {"name": 5} == {"name": "5"}
         if let n = raw as? NSNumber, !(raw is String) {
-            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            // JSON true/false arrive as NSNumber with ObjC type "c"; don't turn them into names.
+            let objcType = String(cString: n.objCType)
+            if objcType == "c" || objcType == "B" { return nil }
             return cleanSlotName(n.stringValue)
         }
         guard let str = raw as? String else { return nil }
@@ -1002,7 +1004,7 @@ final class HuntXControlServer {
             p("motion_roll_deg", "double", 0.0, NSNull(), "Hand-held roll in degrees (-20...20).", range: [-20, 20], group: "motion"),
             p("motion_seed", "int", "random", NSNull(), "Tremor generator seed.", group: "motion"),
             p("isolate_pasteboard", "bool", true, false, "Per-container pasteboard. false = shared system pasteboard.", group: "pasteboard"),
-            p("isolate_app_group", "bool", true, false, "App Group isolation of the container (isolateAppGroup).", aliases: ["isolate_keychain"], group: "keychain"),
+            p("isolate_app_group", "bool", true, false, "App Group isolation of the container (isolateAppGroup).", group: "keychain"),
             p("spoof_idfv", "bool", true, false, "Spoof identifierForVendor. false = real IDFV.", group: "identity"),
             p("idfv", "uuid", "random", NSNull(), "Spoofed IDFV value (UUID), used when spoof_idfv=true.", group: "identity"),
             p("spoof_boot_time", "bool", true, false, "Spoof boot time and uptime. false = real values.", group: "boot"),
@@ -1023,6 +1025,10 @@ final class HuntXControlServer {
             p("locale", "string", "", "", "Locale (e.g. ru_RU). Empty = real.", group: "locale"),
             p("language", "string", "", "", "Language (e.g. ru). Empty = real.", group: "locale"),
             p("region", "string", "", "", "Region (e.g. RU). Empty = real.", group: "locale"),
+            p("isolate_keychain", "bool", true, false, "Keychain isolation hooks of the container. false = hooks not installed, guest sees the host keychain.", group: "keychain"),
+            p("use_app_language", "bool", true, false, "Apply the app setting LCSelectedLanguage. false = ignore it (env language still applies if set).", group: "locale"),
+            p("hide_live_container", "bool|null", NSNull(), false, "Per-slot override of app setting hideLiveContainer. null or \"app\" = follow app setting.", values: [true, false, NSNull()], group: "mask"),
+            p("spoof_sdk_version", "bool|null", NSNull(), false, "Per-slot override of app setting spoofSDKVersion. false = off, true = on, null or \"app\" = follow app setting.", values: [true, false, NSNull()], group: "mask"),
             p("regenerate", "bool", false, false, "Write-only: regenerate random profile values first.", group: "action"),
             p("preserve_locale", "bool", true, false, "Write-only with regenerate: keep locale/language/region/timezone/audio/network.", group: "action")
         ]
@@ -1042,7 +1048,6 @@ final class HuntXControlServer {
             let profile = target.container.ensureEnvProfile(appIdentifier: target.appModel.bundleIdentifier)
             var dict = profile.toJSONDict()
             dict["isolate_app_group"] = target.container.isolateAppGroup
-            dict["isolate_keychain"] = target.container.isolateAppGroup
             return dict
         }
         return (200, "OK", [
@@ -1143,7 +1148,18 @@ final class HuntXControlServer {
         let spoofBatteryValue = Self.jsonBool(json["spoof_battery"])
         let spoofBrightnessValue = Self.jsonBool(json["spoof_brightness"])
         let spoofVolumeValue = Self.jsonBool(json["spoof_volume"])
-        let isolateAppGroupValue = Self.jsonBool(json["isolate_app_group"]) ?? Self.jsonBool(json["isolate_keychain"])
+        let isolateAppGroupValue = Self.jsonBool(json["isolate_app_group"])
+        let isolateKeychainValue = Self.jsonBool(json["isolate_keychain"])
+        let useAppLanguageValue = Self.jsonBool(json["use_app_language"])
+        // Optional overrides: absent = unchanged, null / "app" = follow the app setting, true/false = force.
+        func triState(_ key: String) -> (present: Bool, value: Bool?) {
+            guard let raw = json[key] else { return (false, nil) }
+            if raw is NSNull { return (true, nil) }
+            if let str = raw as? String, ["app", "default", ""].contains(str.trimmingCharacters(in: .whitespaces).lowercased()) { return (true, nil) }
+            return (true, Self.jsonBool(raw))
+        }
+        let hideLCOverride = triState("hide_live_container")
+        let sdkOverride = triState("spoof_sdk_version")
 
         let envDict: [String: Any] = await MainActor.run {
             var profile: LCContainerEnvProfile
@@ -1213,6 +1229,10 @@ final class HuntXControlServer {
             if let spoofBrightnessValue { profile.spoofBrightness = spoofBrightnessValue }
             if let spoofVolumeValue { profile.spoofVolume = spoofVolumeValue }
             if let isolateAppGroupValue { target.container.isolateAppGroup = isolateAppGroupValue }
+            if let isolateKeychainValue { profile.isolateKeychain = isolateKeychainValue }
+            if let useAppLanguageValue { profile.useAppLanguage = useAppLanguageValue }
+            if hideLCOverride.present { profile.hideLiveContainerOverride = hideLCOverride.value }
+            if sdkOverride.present { profile.spoofSDKVersionOverride = sdkOverride.value }
 
             target.container.envProfile = profile
             target.container.makeLCContainerInfoPlist(
@@ -1223,7 +1243,6 @@ final class HuntXControlServer {
             HuntXStore.shared.bumpRevision()
             var dict = profile.toJSONDict()
             dict["isolate_app_group"] = target.container.isolateAppGroup
-            dict["isolate_keychain"] = target.container.isolateAppGroup
             return dict
         }
 

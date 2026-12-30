@@ -73,6 +73,11 @@ void NUDGuestHooksInit(void) {
 
 #if !TARGET_OS_SIMULATOR
     NSString* selectedLanguage = NSUserDefaults.guestAppInfo[@"LCSelectedLanguage"];
+    // HuntX 3.8.20: envProfile.useAppLanguage=false -> ignore the app's LC language override.
+    NSDictionary *hxEnv = [NSUserDefaults.guestContainerInfo[@"envProfile"] isKindOfClass:[NSDictionary class]] ? NSUserDefaults.guestContainerInfo[@"envProfile"] : nil;
+    if ([hxEnv[@"useAppLanguage"] isKindOfClass:[NSNumber class]] && ![hxEnv[@"useAppLanguage"] boolValue]) {
+        selectedLanguage = nil;
+    }
     if(selectedLanguage) {
         [newStandardUserDefaults setObject:@[selectedLanguage] forKey:@"AppleLanguages"];
         CFMutableArrayRef* _CFBundleUserLanguages = getCachedSymbol(@"__CFBundleUserLanguages", coreFoundationHeader);

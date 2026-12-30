@@ -37,6 +37,11 @@ struct LCContainerEnvProfile: Equatable {
     var spoofBattery: Bool
     var spoofBrightness: Bool
     var spoofVolume: Bool
+    // HuntX 3.8.20: keychain isolation hooks, app language override, per-slot overrides of app settings (nil = app setting).
+    var isolateKeychain: Bool
+    var useAppLanguage: Bool
+    var hideLiveContainerOverride: Bool?
+    var spoofSDKVersionOverride: Bool?
 
     static let validAudioRoutes: Set<String> = ["", "speaker", "headphones", "bluetooth"]
     static let validNetworkTypes: Set<String> = ["", "wifi", "lte", "5g"]
@@ -56,7 +61,11 @@ struct LCContainerEnvProfile: Equatable {
         spoofBootTime: Bool = true,
         spoofBattery: Bool = true,
         spoofBrightness: Bool = true,
-        spoofVolume: Bool = true
+        spoofVolume: Bool = true,
+        isolateKeychain: Bool = true,
+        useAppLanguage: Bool = true,
+        hideLiveContainerOverride: Bool? = nil,
+        spoofSDKVersionOverride: Bool? = nil
     ) -> LCContainerEnvProfile {
         let now = Date().timeIntervalSince1970
         let cleanExisting = existingIDFV?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -113,7 +122,11 @@ struct LCContainerEnvProfile: Equatable {
             spoofBootTime: spoofBootTime,
             spoofBattery: spoofBattery,
             spoofBrightness: spoofBrightness,
-            spoofVolume: spoofVolume
+            spoofVolume: spoofVolume,
+            isolateKeychain: isolateKeychain,
+            useAppLanguage: useAppLanguage,
+            hideLiveContainerOverride: hideLiveContainerOverride,
+            spoofSDKVersionOverride: spoofSDKVersionOverride
         )
     }
 
@@ -144,7 +157,11 @@ struct LCContainerEnvProfile: Equatable {
         spoofBootTime: Bool = true,
         spoofBattery: Bool = true,
         spoofBrightness: Bool = true,
-        spoofVolume: Bool = true
+        spoofVolume: Bool = true,
+        isolateKeychain: Bool = true,
+        useAppLanguage: Bool = true,
+        hideLiveContainerOverride: Bool? = nil,
+        spoofSDKVersionOverride: Bool? = nil
     ) {
         self.idfv = idfv
         self.bootTimeEpoch = bootTimeEpoch
@@ -173,6 +190,10 @@ struct LCContainerEnvProfile: Equatable {
         self.spoofBattery = spoofBattery
         self.spoofBrightness = spoofBrightness
         self.spoofVolume = spoofVolume
+        self.isolateKeychain = isolateKeychain
+        self.useAppLanguage = useAppLanguage
+        self.hideLiveContainerOverride = hideLiveContainerOverride
+        self.spoofSDKVersionOverride = spoofSDKVersionOverride
     }
 
     init?(dict: [String: Any]) {
@@ -206,6 +227,10 @@ struct LCContainerEnvProfile: Equatable {
         let sBattery = (dict["spoofBattery"] as? NSNumber)?.boolValue ?? true
         let sBright = (dict["spoofBrightness"] as? NSNumber)?.boolValue ?? true
         let sVolume = (dict["spoofVolume"] as? NSNumber)?.boolValue ?? true
+        let isoKC = (dict["isolateKeychain"] as? NSNumber)?.boolValue ?? true
+        let useAppLang = (dict["useAppLanguage"] as? NSNumber)?.boolValue ?? true
+        let hideLCOverride = (dict["hideLiveContainer"] as? NSNumber)?.boolValue
+        let sdkOverride = (dict["spoofSDKVersion"] as? NSNumber)?.boolValue
 
         self.init(
             idfv: idfv,
@@ -234,12 +259,16 @@ struct LCContainerEnvProfile: Equatable {
             spoofBootTime: sBoot,
             spoofBattery: sBattery,
             spoofBrightness: sBright,
-            spoofVolume: sVolume
+            spoofVolume: sVolume,
+            isolateKeychain: isoKC,
+            useAppLanguage: useAppLang,
+            hideLiveContainerOverride: hideLCOverride,
+            spoofSDKVersionOverride: sdkOverride
         )
     }
 
     func toPlistDict() -> [String: Any] {
-        return [
+        var dict: [String: Any] = [
             "idfv": idfv,
             "bootTimeEpoch": bootTimeEpoch,
             "batteryBaseLevel": batteryBaseLevel,
@@ -266,8 +295,17 @@ struct LCContainerEnvProfile: Equatable {
             "spoofBootTime": spoofBootTime,
             "spoofBattery": spoofBattery,
             "spoofBrightness": spoofBrightness,
-            "spoofVolume": spoofVolume
+            "spoofVolume": spoofVolume,
+            "isolateKeychain": isolateKeychain,
+            "useAppLanguage": useAppLanguage
         ]
+        if let hideLiveContainerOverride {
+            dict["hideLiveContainer"] = hideLiveContainerOverride
+        }
+        if let spoofSDKVersionOverride {
+            dict["spoofSDKVersion"] = spoofSDKVersionOverride
+        }
+        return dict
     }
 
     func toJSONDict() -> [String: Any] {
@@ -301,7 +339,11 @@ struct LCContainerEnvProfile: Equatable {
             "spoof_boot_time": spoofBootTime,
             "spoof_battery": spoofBattery,
             "spoof_brightness": spoofBrightness,
-            "spoof_volume": spoofVolume
+            "spoof_volume": spoofVolume,
+            "isolate_keychain": isolateKeychain,
+            "use_app_language": useAppLanguage,
+            "hide_live_container": hideLiveContainerOverride.map { $0 as Any } ?? NSNull(),
+            "spoof_sdk_version": spoofSDKVersionOverride.map { $0 as Any } ?? NSNull()
         ]
     }
 }
@@ -469,7 +511,11 @@ class LCContainer: NSObject, ObservableObject {
             spoofBootTime: prev?.spoofBootTime ?? true,
             spoofBattery: prev?.spoofBattery ?? true,
             spoofBrightness: prev?.spoofBrightness ?? true,
-            spoofVolume: prev?.spoofVolume ?? true
+            spoofVolume: prev?.spoofVolume ?? true,
+            isolateKeychain: prev?.isolateKeychain ?? true,
+            useAppLanguage: prev?.useAppLanguage ?? true,
+            hideLiveContainerOverride: prev?.hideLiveContainerOverride,
+            spoofSDKVersionOverride: prev?.spoofSDKVersionOverride
         )
         envProfile = fresh
         spoofedIdentifier = fresh.idfv

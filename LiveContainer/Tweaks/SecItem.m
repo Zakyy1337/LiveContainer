@@ -162,6 +162,13 @@ OSStatus new_SecKeyGeneratePair(CFDictionaryRef parameters, SecKeyRef *publicKey
 }
 
 void SecItemGuestHooksInit(void)  {
+    // HuntX 3.8.20: envProfile.isolateKeychain=false -> no keychain isolation hooks (guest sees the host keychain).
+    NSDictionary *hxInfo = [NSUserDefaults guestContainerInfo];
+    NSDictionary *hxEnv = [hxInfo[@"envProfile"] isKindOfClass:[NSDictionary class]] ? hxInfo[@"envProfile"] : nil;
+    if ([hxEnv[@"isolateKeychain"] isKindOfClass:[NSNumber class]] && ![hxEnv[@"isolateKeychain"] boolValue]) {
+        NSLog(@"[LC] keychain isolation disabled by slot env (isolate_keychain=false)");
+        return;
+    }
     const char *homePath = getenv("HOME");
     containerId = homePath ? [NSString stringWithUTF8String:homePath].lastPathComponent : nil;
 
