@@ -1,0 +1,20 @@
+//
+//  HuntXGuestTree.h
+//  LiveContainer
+//
+//  HuntX: GET /guest/tree — дерево видимых view гостевого приложения (TikTok).
+//  В multitask гость живёт в отдельном процессе LiveProcess, а мост 8765 — в процессе LC.
+//  Канал между ними: файлы в общем App Group (LiveContainer/HuntXGuestTree).
+//
+
+#import <Foundation/Foundation.h>
+
+/// Запускается в процессе гостя (только LiveProcess). Ставит наблюдатель запросов.
+void HuntXGuestTreeStart(NSString *containerUUID);
+
+/// Вызывается мостом в процессе LC. Блокирует вызывающий поток до timeout (не вызывать с main thread).
+/// Возвращает готовый JSON-словарь ответа.
+NSDictionary *HuntXGuestTreeRequestFromHost(NSInteger maxElements, BOOL visibleOnly, NSString *preferredContainerUUID, NSTimeInterval timeout);
+
+/// Обход окон текущего процесса на main thread с таймаутом. Для случая, когда гость в том же процессе.
+NSDictionary *HuntXGuestTreeDumpCurrentProcess(NSInteger maxElements, BOOL visibleOnly, NSTimeInterval timeout);

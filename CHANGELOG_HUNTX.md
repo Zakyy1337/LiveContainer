@@ -11,3 +11,12 @@
 - Новые выключатели (false = гость видит реальное значение): `spoof_idfv`, `spoof_boot_time`, `spoof_battery`, `spoof_brightness`, `spoof_volume`. `disk_free_offset_bytes: 0`, пустые строки для locale/language/region/timezone/audio_route/network_type — как и раньше, «не подменять».
 - Все подмены контейнера имеют выключатель в env слота и описаны в `GET /slot/env-schema`: добавлены `isolate_keychain` (false = хуки keychain не ставятся), `use_app_language` (false = игнорировать язык приложения LCSelectedLanguage), `hide_live_container` и `spoof_sdk_version` (переопределение настроек приложения на слот; null или "app" = как у приложения). `isolate_keychain` больше не алиас `isolate_app_group`.
 - Исправление возможной ошибки компиляции: проверка JSON bool без CFGetTypeID/CFBooleanGetTypeID (через `objCType`).
+
+## feature/guest-tree — GET /guest/tree
+
+- `GET /guest/tree?max=600&visible=1` — дерево видимых view гостевого приложения (TikTok) изнутри его процесса LiveProcess. Нужен потому, что WDA `/source` видит только скрытый UI LC под гостем.
+- Ответ: `{ok, guest_active, bundle, container, pid, screen:{w,h,scale}, windows, count, truncated, responders, elements:[{cls, label, text, placeholder?, value?, frame:{x,y,w,h}, enabled, hidden, alpha, secure, interactive, depth, id?, window_level?}]}`. Координаты — в точках экрана гостя.
+- `visible=0` — не отбрасывать hidden/прозрачные/нулевые/заэкранные. `max` 1..5000 (по умолчанию 600).
+- Если гость не ответил за ~2.5 с: HTTP 503, `{ok:false, guest_active:false, error:"guest_not_responding"}`.
+- Текст secure-полей не отдаётся (`secure:true`, `text:""`).
+- Канал LC ↔ LiveProcess: файлы в App Group `LiveContainer/HuntXGuestTree/` (`request.json`, `resp-<id>-<pid>.json`). Существующий XPC LivePlugIn не трогали: он одноразовый (конфигурация запуска), хост рвёт соединение на неизвестной команде.

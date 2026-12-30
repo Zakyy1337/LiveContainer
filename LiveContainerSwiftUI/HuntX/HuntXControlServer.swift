@@ -280,6 +280,17 @@ final class HuntXControlServer {
         })
     }
 
+    static func guestTreeMax(_ raw: String?) -> Int {
+        guard let raw, let v = Int(raw.trimmingCharacters(in: .whitespaces)) else { return 600 }
+        return min(max(v, 1), 5000)
+    }
+
+    static func guestTreeVisible(_ raw: String?) -> Bool {
+        guard let raw else { return true }
+        let v = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        return !(v == "0" || v == "false" || v == "no")
+    }
+
     // MARK: - Routing
 
     private func routeRequest(method: String, path: String, queryItems: [String: String], bodyData: Data, connection: NWConnection) async {
@@ -372,6 +383,20 @@ final class HuntXControlServer {
 
         case ("GET", "/slot/env-schema"):
             sendJSON(connection: connection, body: Self.envSchemaPayload())
+
+        case ("GET", "/guest/tree"):
+            let maxElements = HuntXControlServer.guestTreeMax(queryItems["max"])
+            let visibleOnly = HuntXControlServer.guestTreeVisible(queryItems["visible"])
+            let preferred = await MainActor.run { HuntXOverlayManager.shared.currentActiveDataUUID }
+            // Файловый обмен с LiveProcess ждёт до ~2.5 с — не на main и не на очереди listener'а.
+            let payload: [String: Any] = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = HuntXGuestTreeRequestFromHost(maxElements, visibleOnly, preferred, 2.5)
+                    continuation.resume(returning: (result as? [String: Any]) ?? ["ok": false, "error": "bad_response"])
+                }
+            }
+            let ok = (payload["ok"] as? NSNumber)?.boolValue ?? false
+            sendJSON(connection: connection, status: ok ? 200 : 503, reason: ok ? "OK" : "Service Unavailable", body: payload)
 
         case ("POST", "/keyboard/dismiss"):
             await MainActor.run {

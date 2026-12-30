@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include "../litehook/src/litehook.h"
 #import "Tweaks/Tweaks.h"
+#import "Tweaks/HuntXGuestTree.h"
 #include <mach-o/ldsyms.h>
 
 extern char **environ;
@@ -646,6 +647,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     }
     if (!isSideStore) {
         EnvProfileGuestHooksInit(containerInfoPath, dataUUID);
+    }
+    // HuntX: /guest/tree — гость (LiveProcess) отвечает мосту LC деревом своих view.
+    if (isLiveProcess && !isSideStore) {
+        HuntXGuestTreeStart(dataUUID);
     }
     
     bool is32bit = [guestAppInfo[@"is32bit"] boolValue];
