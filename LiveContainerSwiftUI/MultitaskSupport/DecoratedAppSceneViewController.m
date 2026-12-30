@@ -103,6 +103,9 @@
     } setter:^(CGFloat ratio) {
         [weakSelf applyScaleRatio:ratio];
     }];
+    [HuntXOverlayManager.shared registerAliveCheckerWithDataUUID:dataUUID checker:^BOOL{
+        return weakSelf != nil && weakSelf.appSceneVC != nil && [weakSelf.appSceneVC isAppRunning];
+    }];
 
     return self;
 }
@@ -361,6 +364,9 @@
             [MultitaskRelaunchManager scheduleRelaunchIfNeededWithBundleId:self.appSceneVC.bundleId dataUUID:self.dataUUID isManualTermination:isManual];
         }
     } else {
+        if (self.dataUUID) {
+            [HuntXOverlayManager.shared markGuestExitedWithDataUUID:self.dataUUID reason:@"app_terminated"];
+        }
         UILabel *label = [[UILabel alloc] initWithFrame:self.view.bounds];
         label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         label.lineBreakMode = NSLineBreakByWordWrapping;
@@ -374,6 +380,9 @@
 - (void)appSceneVC:(AppSceneViewController*)vc didInitializeWithError:(NSError *)error {
     dispatch_async(dispatch_get_main_queue(), ^{
         if(error) {
+            if (self.dataUUID) {
+                [HuntXOverlayManager.shared markGuestExitedWithDataUUID:self.dataUUID reason:(error.localizedDescription ?: @"init_error")];
+            }
             [vc appTerminationCleanUp];
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"lc.common.error".loc message:error.localizedDescription preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.ok".loc style:UIAlertActionStyleCancel handler:nil]];

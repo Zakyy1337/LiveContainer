@@ -15,6 +15,11 @@
 @import ObjectiveC;
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <os/lock.h>
+#ifndef MH_DYLIB_IN_CACHE
+#define MH_DYLIB_IN_CACHE 0x80000000
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
@@ -52,6 +57,7 @@ static const void *kPortOverrideNameKey = &kPortOverrideNameKey;
 static BOOL gMaskLCEnabled = YES;
 static NSString *gGuestBundlePath = nil;
 static char *gGuestBundlePathCStr = NULL;
+static size_t gGuestBundlePathLen = 0;
 static char *gGuestExecPathCStr = NULL;
 
 // MARK: - Helpers
@@ -227,12 +233,34 @@ static BOOL env_is_hidden_image_name(const char *path) {
     return NO;
 }
 
-static uint32_t env_visible_dyld_count(void) {
-    uint32_t realCount = orig_dyld_image_count();
-    uint32_t visible = 0;
-    for (uint32_t i = 0; i < realCount; i++) {
+static os_unfair_lock gDyldCacheLock = OS_UNFAIR_LOCK_INIT;
+static uint32_t *gVisibleDyldMap = NULL;
+static uint32_t gVisibleDyldCap = 0;
+static uint32_t gVisibleDyldCount = 0;
+static uint32_t gCachedRealDyldCount = 0;
+
+static void env_refresh_dyld_cache_locked(uint32_t realCount) {
+    if (realCount == gCachedRealDyldCount) {
+        return;
+    }
+    uint32_t startIdx = gCachedRealDyldCount;
+    if (realCount < gCachedRealDyldCount) {
+        // Rare: dyld image count shrank (dlclose); rebuild from scratch.
+        startIdx = 0;
+        gVisibleDyldCount = 0;
+    }
+    if (realCount > gVisibleDyldCap) {
+        uint32_t newCap = realCount + 64;
+        uint32_t *newBuf = (uint32_t *)realloc(gVisibleDyldMap, (size_t)newCap * sizeof(uint32_t));
+        if (!newBuf) {
+            return;
+        }
+        gVisibleDyldMap = newBuf;
+        gVisibleDyldCap = newCap;
+    }
+    for (uint32_t i = startIdx; i < realCount; i++) {
         if (i == lcImageIndex) {
-            visible++;
+            gVisibleDyldMap[gVisibleDyldCount++] = appMainImageIndex;
             continue;
         }
         if (i == appMainImageIndex) {
@@ -242,35 +270,27 @@ static uint32_t env_visible_dyld_count(void) {
         if (env_is_hidden_image_name(name)) {
             continue;
         }
-        visible++;
+        gVisibleDyldMap[gVisibleDyldCount++] = i;
     }
+    gCachedRealDyldCount = realCount;
+}
+
+static uint32_t env_visible_dyld_count(void) {
+    uint32_t realCount = orig_dyld_image_count();
+    os_unfair_lock_lock(&gDyldCacheLock);
+    env_refresh_dyld_cache_locked(realCount);
+    uint32_t visible = gVisibleDyldCount;
+    os_unfair_lock_unlock(&gDyldCacheLock);
     return visible;
 }
 
 static uint32_t env_map_visible_index(uint32_t targetVisible) {
     uint32_t realCount = orig_dyld_image_count();
-    uint32_t visible = 0;
-    for (uint32_t i = 0; i < realCount; i++) {
-        if (i == lcImageIndex) {
-            if (visible == targetVisible) {
-                return appMainImageIndex;
-            }
-            visible++;
-            continue;
-        }
-        if (i == appMainImageIndex) {
-            continue;
-        }
-        const char *name = orig_dyld_get_image_name(i);
-        if (env_is_hidden_image_name(name)) {
-            continue;
-        }
-        if (visible == targetVisible) {
-            return i;
-        }
-        visible++;
-    }
-    return targetVisible;
+    os_unfair_lock_lock(&gDyldCacheLock);
+    env_refresh_dyld_cache_locked(realCount);
+    uint32_t mapped = (targetVisible < gVisibleDyldCount) ? gVisibleDyldMap[targetVisible] : targetVisible;
+    os_unfair_lock_unlock(&gDyldCacheLock);
+    return mapped;
 }
 
 static uint32_t mask_dyld_image_count(void) {
@@ -300,14 +320,15 @@ static int mask_dladdr(const void *addr, Dl_info *info) {
 
 // embedded.mobileprovision hiding (scoped strictly to guest app bundle)
 static BOOL env_is_guest_mobileprovision_cstr(const char *path) {
-    if (!path || !gGuestBundlePathCStr) return NO;
-    size_t bLen = strlen(gGuestBundlePathCStr);
-    size_t pLen = strlen(path);
-    const char *suffix = "/embedded.mobileprovision";
-    size_t sLen = strlen(suffix);
-    if (pLen < bLen + sLen) return NO;
-    if (strncmp(path, gGuestBundlePathCStr, bLen) != 0) return NO;
-    return strcmp(path + (pLen - sLen), suffix) == 0;
+    if (!path || !gGuestBundlePathCStr || gGuestBundlePathLen == 0) return NO;
+    if (path[0] != gGuestBundlePathCStr[0]) return NO;
+    if (strncmp(path, gGuestBundlePathCStr, gGuestBundlePathLen) != 0) return NO;
+    static const char kSuffix[] = "/embedded.mobileprovision";
+    const size_t sLen = sizeof(kSuffix) - 1;
+    const char *rest = path + gGuestBundlePathLen;
+    size_t rLen = strlen(rest);
+    if (rLen < sLen) return NO;
+    return memcmp(rest + (rLen - sLen), kSuffix, sLen) == 0;
 }
 
 static BOOL env_is_guest_mobileprovision_nsstr(NSString *path) {
@@ -424,6 +445,13 @@ void EnvProfileMediaNetHooksInit(NSDictionary *profile) {
     });
 }
 
+// Skip system dylibs in the dyld shared cache (~700+ images): only guest app
+// binary, embedded frameworks and tweaks need masking rebinds.
+static bool env_should_rebind_image(const mach_header_u *header) {
+    if (!header) return false;
+    return (header->flags & MH_DYLIB_IN_CACHE) == 0;
+}
+
 void EnvProfilePostBootstrapMaskInit(NSString *guestBundlePath, const char *guestExecPath) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -433,27 +461,28 @@ void EnvProfilePostBootstrapMaskInit(NSString *guestBundlePath, const char *gues
         if (guestBundlePath.length > 0) {
             gGuestBundlePath = [guestBundlePath copy];
             gGuestBundlePathCStr = strdup(guestBundlePath.fileSystemRepresentation);
+            gGuestBundlePathLen = gGuestBundlePathCStr ? strlen(gGuestBundlePathCStr) : 0;
         }
         if (guestExecPath && guestExecPath[0] != '\0') {
             gGuestExecPathCStr = strdup(guestExecPath);
         }
 
-        // 1. Dyld image filtering & dladdr masking (safe after appMainImageIndex is captured)
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_image_count, mask_dyld_image_count, nil);
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_header, mask_dyld_get_image_header, nil);
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_vmaddr_slide, mask_dyld_get_image_vmaddr_slide, nil);
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_name, mask_dyld_get_image_name, nil);
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, dladdr, mask_dladdr, nil);
-
-        // 2. Hide embedded.mobileprovision inside guest app bundle
+        // 1. Hide embedded.mobileprovision inside guest app bundle & scrub injection env vars
+        // (installed before _dyld_*/dladdr hooks so litehook's own lookups see real dyld/dladdr)
         if (gGuestBundlePath.length > 0) {
             mask_swizzle_inst([NSFileManager class], @selector(fileExistsAtPath:), @selector(huntx_mask_fileExistsAtPath:));
             mask_swizzle_inst([NSFileManager class], @selector(fileExistsAtPath:isDirectory:), @selector(huntx_mask_fileExistsAtPath:isDirectory:));
-            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, access, mask_access, nil);
-            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, stat, mask_stat, nil);
+            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, access, mask_access, env_should_rebind_image);
+            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, stat, mask_stat, env_should_rebind_image);
         }
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, getenv, mask_getenv, env_should_rebind_image);
 
-        // 3. Scrub injection-related env vars (leaving LC_HOME_PATH/LP_HOME_PATH/HOME intact for LC's own hooks)
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, getenv, mask_getenv, nil);
+        // 2. Pre-warm dyld visible-index cache and install O(1) dyld/dladdr hooks
+        (void)env_visible_dyld_count();
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, dladdr, mask_dladdr, env_should_rebind_image);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_image_count, mask_dyld_image_count, env_should_rebind_image);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_header, mask_dyld_get_image_header, env_should_rebind_image);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_vmaddr_slide, mask_dyld_get_image_vmaddr_slide, env_should_rebind_image);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_name, mask_dyld_get_image_name, env_should_rebind_image);
     });
 }

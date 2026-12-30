@@ -445,6 +445,16 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         symlink(target.UTF8String, tweakLoaderPath.UTF8String);
     }
 
+    // When guest app requests JIT ("Launch with JIT") and an imported cert is also present,
+    // LCBootstrap previously skipped the CS_DEBUGGED wait (line 337) and checked JIT at ~190ms
+    // before PC debugproxy vAttach (~700-1200ms). Wait up to 3.0s for CS_DEBUGGED so
+    // init_bypassDyldLibValidation() runs before dlopen; if no debugger attaches, continue JIT-less.
+    if ([guestAppInfo[@"isJITNeeded"] boolValue] && !checkJITEnabled()) {
+        for (int i = 0; i < 30 && !checkJITEnabled(); i++) {
+            usleep(1000 * 100);
+        }
+    }
+
     // If JIT is enabled, bypass library validation so we can load arbitrary binaries
     bool isJitEnabled = checkJITEnabled();
     if (isJitEnabled) {

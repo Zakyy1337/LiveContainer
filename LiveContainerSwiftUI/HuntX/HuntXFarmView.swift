@@ -405,6 +405,7 @@ struct HuntXFarmView: View {
 
         // Ensure maximized multitask window so TikTok opens fullscreen immediately
         UserDefaults.standard.set(true, forKey: "LCLaunchMultitaskMaximized")
+        UserDefaults.standard.set(true, forKey: "BKNoWatchdogs")
         LCUtils.appGroupUserDefault.set(0, forKey: "LCMultitaskMode")
 
         HuntXOverlayManager.shared.prepareLaunch(slot: slot) {
@@ -421,7 +422,7 @@ struct HuntXFarmView: View {
             }
             let canMultitask: Bool
             if #available(iOS 16.0, *) {
-                canMultitask = (LCUtils.liveProcessBundleIdentifier() != nil)
+                canMultitask = (LCUtils.liveProcessBundleIdentifier() != nil) && !UserDefaults.standard.bool(forKey: "HuntXDisableMultitask")
             } else {
                 canMultitask = false
             }
@@ -432,6 +433,21 @@ struct HuntXFarmView: View {
                     containerFolderName: slot.container.folderName
                 )
             } catch {
+                if canMultitask {
+                    do {
+                        try await slot.appModel.runApp(
+                            multitask: false,
+                            containerFolderName: slot.container.folderName
+                        )
+                        return
+                    } catch {
+                        await MainActor.run {
+                            errorMessage = error.localizedDescription
+                            errorShow = true
+                        }
+                        return
+                    }
+                }
                 await MainActor.run {
                     errorMessage = error.localizedDescription
                     errorShow = true

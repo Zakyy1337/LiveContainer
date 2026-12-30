@@ -12,9 +12,17 @@ import UIKit
     private var closeHandlers: [String: () -> Void] = [:]
     private var scaleGetters: [String: () -> CGFloat] = [:]
     private var scaleSetters: [String: (CGFloat) -> Void] = [:]
+    private var aliveCheckers: [String: () -> Bool] = [:]
+    private var exitedReasons: [String: String] = [:]
     @objc public var isActive: Bool { !closeHandlers.isEmpty || activeDataUUID != nil }
     @objc public var currentActiveDataUUID: String? { activeDataUUID }
-    var isWindowRunning: Bool { !closeHandlers.isEmpty }
+    var hasOpenWindow: Bool { !closeHandlers.isEmpty }
+    var isWindowRunning: Bool {
+        for uuid in closeHandlers.keys {
+            if isGuestAlive(for: uuid) { return true }
+        }
+        return false
+    }
     private var activeDataUUID: String?
     private var activeSlotBadge: String = "#01"
     private var activeSlotName: String = ""
@@ -43,12 +51,14 @@ import UIKit
         activeContainerURL = slot.container.containerURL
         onTriggerNextSlot = onNext
         pendingNextLaunch = false
+        exitedReasons.removeValue(forKey: slot.container.folderName)
     }
 
     @objc public func registerWindow(dataUUID: String, closeHandler: @escaping () -> Void) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.closeHandlers[dataUUID] = closeHandler
+            self.exitedReasons.removeValue(forKey: dataUUID)
             self.activeDataUUID = dataUUID
 
             if self.activeContainerURL == nil || self.activeSlotName.isEmpty {
@@ -90,6 +100,37 @@ import UIKit
             self.scaleGetters[dataUUID] = getter
             self.scaleSetters[dataUUID] = setter
         }
+    }
+
+    @objc public func registerAliveChecker(dataUUID: String, checker: @escaping () -> Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.aliveCheckers[dataUUID] = checker
+        }
+    }
+
+    @objc public func markGuestExited(dataUUID: String, reason: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.exitedReasons[dataUUID] = reason.isEmpty ? "app_terminated" : reason
+        }
+    }
+
+    func isGuestAlive(for uuid: String) -> Bool {
+        guard closeHandlers[uuid] != nil else { return false }
+        if exitedReasons[uuid] != nil { return false }
+        if let checker = aliveCheckers[uuid] {
+            return checker()
+        }
+        return true
+    }
+
+    func hasRegisteredWindow(for uuid: String) -> Bool {
+        return closeHandlers[uuid] != nil
+    }
+
+    func guestExitReason(for uuid: String) -> String? {
+        return exitedReasons[uuid]
     }
 
     func currentScaleRatio() -> CGFloat {
@@ -141,6 +182,8 @@ import UIKit
             self.closeHandlers.removeValue(forKey: dataUUID)
             self.scaleGetters.removeValue(forKey: dataUUID)
             self.scaleSetters.removeValue(forKey: dataUUID)
+            self.aliveCheckers.removeValue(forKey: dataUUID)
+            self.exitedReasons.removeValue(forKey: dataUUID)
 
             // Auto-clean cache for the exited container if enabled
             let urlToClean = self.resolveContainerURL(for: dataUUID)

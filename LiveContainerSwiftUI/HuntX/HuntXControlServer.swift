@@ -320,7 +320,9 @@ final class HuntXControlServer {
         case ("POST", "/slot/launch"):
             let slotIndex = (json["slot"] as? NSNumber)?.intValue
             let uuid = (json["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let (status, reason, payload) = await launchSlot(slotIndex: slotIndex, uuid: uuid)
+            let multitaskOverride = (json["multitask"] as? NSNumber)?.boolValue
+            let fallbackNonMultitask = (json["fallback_non_multitask"] as? NSNumber)?.boolValue ?? false
+            let (status, reason, payload) = await launchSlot(slotIndex: slotIndex, uuid: uuid, multitaskOverride: multitaskOverride, fallbackNonMultitask: fallbackNonMultitask)
             sendJSON(connection: connection, status: status, reason: reason, body: payload)
 
         case ("POST", "/slot/close"):
@@ -529,6 +531,9 @@ final class HuntXControlServer {
             if let handle = activeSlot.map({ store.handle(for: $0.container.folderName) }), !handle.isEmpty {
                 resp["active_handle"] = handle
             }
+            if let activeUUID, let exitReason = overlay.guestExitReason(for: activeUUID) {
+                resp["guest_exit_reason"] = exitReason
+            }
             return resp
         }
     }
@@ -602,11 +607,11 @@ final class HuntXControlServer {
         }
     }
 
-    private func launchSlot(slotIndex: Int?, uuid: String?) async -> (Int, String, [String: Any]) {
+    private func launchSlot(slotIndex: Int?, uuid: String?, multitaskOverride: Bool? = nil, fallbackNonMultitask: Bool = false) async -> (Int, String, [String: Any]) {
         guard let target = await resolveTargetSlot(slotIndex: slotIndex, uuid: uuid) else {
             return (404, "Not Found", ["ok": false, "error": "slot_not_found"])
         }
-        return await launchResolvedSlot(target)
+        return await launchResolvedSlot(target, multitaskOverride: multitaskOverride, fallbackNonMultitask: fallbackNonMultitask)
     }
 
     private func launchNextSlot() async -> (Int, String, [String: Any]) {
@@ -621,9 +626,9 @@ final class HuntXControlServer {
         return await launchResolvedSlot(target)
     }
 
-    private func launchResolvedSlot(_ target: HuntXSlotItem) async -> (Int, String, [String: Any]) {
+    private func launchResolvedSlot(_ target: HuntXSlotItem, multitaskOverride: Bool? = nil, fallbackNonMultitask: Bool = false) async -> (Int, String, [String: Any]) {
         let wasRunning = await MainActor.run { () -> Bool in
-            if HuntXOverlayManager.shared.isWindowRunning {
+            if HuntXOverlayManager.shared.hasOpenWindow {
                 HuntXOverlayManager.shared.closeCurrentWindow(andLaunchNext: false)
                 return true
             }
@@ -637,6 +642,7 @@ final class HuntXControlServer {
         await MainActor.run {
             HuntXStore.shared.markSlotStarted(target.container.folderName)
             UserDefaults.standard.set(true, forKey: "LCLaunchMultitaskMaximized")
+            UserDefaults.standard.set(true, forKey: "BKNoWatchdogs")
             LCUtils.appGroupUserDefault.set(0, forKey: "LCMultitaskMode")
             HuntXOverlayManager.shared.prepareLaunch(slot: target) {
                 Task {
@@ -645,26 +651,99 @@ final class HuntXControlServer {
             }
         }
 
-        let canMultitask: Bool
+        let supportsMultitask: Bool
         if #available(iOS 16.0, *) {
-            canMultitask = (LCUtils.liveProcessBundleIdentifier() != nil)
+            supportsMultitask = (LCUtils.liveProcessBundleIdentifier() != nil)
         } else {
-            canMultitask = false
+            supportsMultitask = false
+        }
+        let disableMultitaskPref = UserDefaults.standard.bool(forKey: "HuntXDisableMultitask")
+        let useMultitask = multitaskOverride ?? (supportsMultitask && !disableMultitaskPref)
+        let targetUUID = target.container.folderName
+
+        func runNonMultitaskFallback() async -> (Int, String, [String: Any]) {
+            do {
+                try await target.appModel.runApp(
+                    multitask: false,
+                    containerFolderName: targetUUID
+                )
+                return (200, "OK", [
+                    "ok": true,
+                    "slot": target.index,
+                    "label": target.formattedIndex,
+                    "uuid": targetUUID,
+                    "name": target.displayName,
+                    "multitask": false,
+                    "fallback": true
+                ])
+            } catch {
+                return (500, "Internal Server Error", [
+                    "ok": false,
+                    "error": error.localizedDescription,
+                    "multitask": false
+                ])
+            }
         }
 
         do {
             try await target.appModel.runApp(
-                multitask: canMultitask,
-                containerFolderName: target.container.folderName
+                multitask: useMultitask,
+                containerFolderName: targetUUID
             )
+
+            if useMultitask {
+                // Wait briefly for DecoratedAppSceneViewController + LiveProcess spawn/init
+                var exitReason: String? = nil
+                var alive = false
+                for _ in 0..<18 {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    let state = await MainActor.run { () -> (Bool, Bool, String?) in
+                        let om = HuntXOverlayManager.shared
+                        return (om.hasRegisteredWindow(for: targetUUID), om.isGuestAlive(for: targetUUID), om.guestExitReason(for: targetUUID))
+                    }
+                    exitReason = state.2
+                    alive = state.1
+                    if exitReason != nil { break }
+                    if state.0 && alive { break }
+                }
+                if let exitReason {
+                    if fallbackNonMultitask {
+                        return await runNonMultitaskFallback()
+                    }
+                    return (500, "Internal Server Error", [
+                        "ok": false,
+                        "error": "guest_exited",
+                        "exit_reason": exitReason,
+                        "is_running": false,
+                        "slot": target.index,
+                        "label": target.formattedIndex,
+                        "uuid": targetUUID,
+                        "name": target.displayName
+                    ])
+                }
+                return (200, "OK", [
+                    "ok": true,
+                    "slot": target.index,
+                    "label": target.formattedIndex,
+                    "uuid": targetUUID,
+                    "name": target.displayName,
+                    "multitask": true,
+                    "is_running": alive
+                ])
+            }
+
             return (200, "OK", [
                 "ok": true,
                 "slot": target.index,
                 "label": target.formattedIndex,
-                "uuid": target.container.folderName,
-                "name": target.displayName
+                "uuid": targetUUID,
+                "name": target.displayName,
+                "multitask": false
             ])
         } catch {
+            if useMultitask && fallbackNonMultitask {
+                return await runNonMultitaskFallback()
+            }
             return (500, "Internal Server Error", [
                 "ok": false,
                 "error": error.localizedDescription
@@ -692,7 +771,7 @@ final class HuntXControlServer {
 
         let closedCurrent = await MainActor.run { () -> Bool in
             if HuntXOverlayManager.shared.currentActiveDataUUID == target.container.folderName,
-               HuntXOverlayManager.shared.isWindowRunning {
+               HuntXOverlayManager.shared.hasOpenWindow {
                 HuntXOverlayManager.shared.closeCurrentWindow(andLaunchNext: false)
                 return true
             }
@@ -910,7 +989,7 @@ final class HuntXControlServer {
         let targetUUID = target.container.folderName
         let isRunningTarget = await MainActor.run { () -> Bool in
             HuntXOverlayManager.shared.currentActiveDataUUID == targetUUID &&
-            HuntXOverlayManager.shared.isWindowRunning
+            HuntXOverlayManager.shared.hasOpenWindow
         }
 
         if isRunningTarget {
