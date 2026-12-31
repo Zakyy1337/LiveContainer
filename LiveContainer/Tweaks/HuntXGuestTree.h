@@ -25,3 +25,9 @@ NSDictionary *HuntXGuestTreeDumpCurrentProcessOnScreen(NSInteger maxElements, BO
 
 /// GET /guest/events?since=<unix ts>&max=50. Все строки могут быть пустыми (значения по умолчанию).
 NSDictionary *HuntXGuestEventsRequestFromHost(NSString *rawSince, NSString *rawMax, NSString *preferredContainerUUID, NSTimeInterval timeout);
+
+/// GET /guest/health — читает heartbeat-*.json из App Group без запроса к гостю.
+NSDictionary *HuntXGuestHealthFromHost(NSString *preferredContainerUUID);
+
+/// GET /guest/introspect?prefix=AWEUser&max=200 — список классов и селекторов рантайма гостя.
+NSDictionary *HuntXGuestIntrospectRequestFromHost(NSString *rawPrefix, NSString *rawMax, NSString *preferredContainerUUID, NSTimeInterval timeout);

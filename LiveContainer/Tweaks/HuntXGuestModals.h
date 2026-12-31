@@ -13,3 +13,6 @@ void HuntXGuestModalsInstall(void);
 NSArray *HuntXGuestModalsSnapshot(void);
 NSArray *HuntXGuestEventsSnapshot(double since, NSInteger maxEvents);
 NSDictionary *HuntXGuestEventsResponse(double since, NSInteger maxEvents);
+
+/// Добавляет произвольное событие (например, type:"toast") в общий буфер /guest/events. Вызывать на main thread.
+void HuntXGuestModalsAppendEvent(NSDictionary *event);

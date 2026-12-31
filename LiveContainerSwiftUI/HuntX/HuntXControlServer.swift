@@ -414,6 +414,32 @@ final class HuntXControlServer {
             let ok: Bool = (payload["ok"] as? NSNumber)?.boolValue ?? false
             sendJSON(connection: connection, status: ok ? 200 : 503, reason: ok ? "OK" : "Service Unavailable", body: payload)
 
+        case ("GET", "/guest/health"):
+            let activeUUID: String? = await MainActor.run { HuntXOverlayManager.shared.currentActiveDataUUID }
+            let preferred: String = activeUUID ?? ""
+            let payload: [String: Any] = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = HuntXGuestHealthFromHost(preferred)
+                    continuation.resume(returning: (result as? [String: Any]) ?? ["ok": false, "alive": false, "error": "bad_response"])
+                }
+            }
+            let ok: Bool = (payload["ok"] as? NSNumber)?.boolValue ?? false
+            sendJSON(connection: connection, status: ok ? 200 : 503, reason: ok ? "OK" : "Service Unavailable", body: payload)
+
+        case ("GET", "/guest/introspect"):
+            let rawPrefix: String = queryItems["prefix"] ?? ""
+            let rawMax: String = queryItems["max"] ?? ""
+            let activeUUID: String? = await MainActor.run { HuntXOverlayManager.shared.currentActiveDataUUID }
+            let preferred: String = activeUUID ?? ""
+            let payload: [String: Any] = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = HuntXGuestIntrospectRequestFromHost(rawPrefix, rawMax, preferred, 3.0)
+                    continuation.resume(returning: (result as? [String: Any]) ?? ["ok": false, "error": "bad_response"])
+                }
+            }
+            let ok: Bool = (payload["ok"] as? NSNumber)?.boolValue ?? false
+            sendJSON(connection: connection, status: ok ? 200 : 503, reason: ok ? "OK" : "Service Unavailable", body: payload)
+
         case ("POST", "/keyboard/dismiss"):
             await MainActor.run {
                 HuntXOverlayManager.shared.dismissKeyboard()

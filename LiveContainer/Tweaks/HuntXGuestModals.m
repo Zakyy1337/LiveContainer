@@ -336,3 +336,11 @@ NSDictionary *HuntXGuestEventsResponse(double since, NSInteger maxEvents) {
              @"events": events ?: @[],
              @"modals": modals ?: @[]};
 }
+
+void HuntXGuestModalsAppendEvent(NSDictionary *event) {
+    if (![event isKindOfClass:[NSDictionary class]]) return;
+    @try {
+        HXGMAppend([event mutableCopy]);
+    } @catch (NSException *e) {
+    }
+}

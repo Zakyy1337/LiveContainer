@@ -9,6 +9,7 @@
 
 #import "HuntXGuestTree.h"
 #import "HuntXGuestModals.h"
+#import "HuntXGuestTelemetry.h"
 #import "LCSharedUtils.h"
 #import "utils.h"
 #import <UIKit/UIKit.h>
@@ -511,6 +512,11 @@ static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly, BOO
         resp[@"modals"] = @[];
         resp[@"events_tail"] = @[];
     }
+    @try { resp[@"account"] = HuntXGuestAccountSnapshot() ?: [NSNull null]; } @catch (NSException *e) { resp[@"account"] = [NSNull null]; }
+    @try { resp[@"keyboard"] = HuntXGuestKeyboardSnapshot(); } @catch (NSException *e) { resp[@"keyboard"] = @{@"visible": @NO, @"frame": @{@"x": @0, @"y": @0, @"w": @0, @"h": @0}, @"top": [NSNull null], @"ts": @0}; }
+    @try { resp[@"toasts"] = HuntXGuestToastsSnapshot(); } @catch (NSException *e) { resp[@"toasts"] = @[]; }
+    @try { resp[@"player"] = HuntXGuestPlayerSnapshot(topWindows) ?: [NSNull null]; } @catch (NSException *e) { resp[@"player"] = [NSNull null]; }
+    @try { resp[@"heartbeat"] = HuntXGuestHeartbeatSnapshot(); } @catch (NSException *e) { resp[@"heartbeat"] = @{@"main_ts": @0, @"lag_ms": @0, @"pid": @(getpid())}; }
     resp[@"onscreen"] = @(onscreenOnly);
     resp[@"filtered_onscreen"] = @(st.filtered);
     resp[@"elements"] = elements;
@@ -632,7 +638,16 @@ static void HXGTGuestPoll(NSString *dir) {
         if ([onscreenValue isKindOfClass:[NSNumber class]]) onscreenOnly = [onscreenValue boolValue];
         NSMutableDictionary *resp = nil;
         id kind = req[@"kind"];
-        if ([kind isKindOfClass:[NSString class]] && [(NSString *)kind isEqualToString:@"events"]) {
+        if ([kind isKindOfClass:[NSString class]] && [(NSString *)kind isEqualToString:@"introspect"]) {
+            id prefVal = req[@"prefix"];
+            NSString *prefix = [prefVal isKindOfClass:[NSString class]] ? (NSString *)prefVal : @"";
+            id maxVal = req[@"max"];
+            NSInteger iMax = [maxVal isKindOfClass:[NSNumber class]] ? [(NSNumber *)maxVal integerValue] : 200;
+            resp = [HuntXGuestIntrospect(prefix, iMax) mutableCopy];
+            resp[@"bundle"] = [NSBundle mainBundle].bundleIdentifier ?: @"";
+            resp[@"pid"] = @(getpid());
+            if (gHXGTContainerUUID.length) resp[@"container"] = gHXGTContainerUUID;
+        } else if ([kind isKindOfClass:[NSString class]] && [(NSString *)kind isEqualToString:@"events"]) {
             id sinceValue = req[@"since"];
             double since = [sinceValue isKindOfClass:[NSNumber class]] ? [(NSNumber *)sinceValue doubleValue] : 0;
             id evMaxValue = req[@"max"];
@@ -662,6 +677,10 @@ void HuntXGuestTreeStart(NSString *containerUUID) {
         gHXGTContainerUUID = [containerUUID copy];
         @try {
             HuntXGuestModalsInstall();
+        } @catch (NSException *e) {
+        }
+        @try {
+            HuntXGuestTelemetryStart(containerUUID, HXGTDirectory());
         } @catch (NSException *e) {
         }
         dispatch_queue_t q = dispatch_queue_create("com.huntx.guesttree.guest", DISPATCH_QUEUE_SERIAL);
@@ -706,8 +725,14 @@ static NSDictionary *HXGTHostRequest(NSInteger maxElements, BOOL visibleOnly, BO
         [fail removeObjectForKey:@"elements"];
         [fail removeObjectForKey:@"count"];
         [fail removeObjectForKey:@"truncated"];
-        fail[@"events"] = @[];
-        fail[@"modals"] = @[];
+        NSString *kindStr = [eventsParams[@"kind"] isKindOfClass:[NSString class]] ? eventsParams[@"kind"] : @"";
+        if ([kindStr isEqualToString:@"introspect"]) {
+            fail[@"classes"] = @[];
+            fail[@"matches"] = @[];
+        } else {
+            fail[@"events"] = @[];
+            fail[@"modals"] = @[];
+        }
     }
     if (!HXGTWriteJSONAtomic(req, [dir stringByAppendingPathComponent:@"request.json"])) {
         fail[@"error"] = @"request_write_failed";
@@ -757,7 +782,7 @@ static NSDictionary *HXGTHostRequest(NSInteger maxElements, BOOL visibleOnly, BO
     }
     NSMutableDictionary *out = [chosen mutableCopy];
     [out removeObjectForKey:@"id"];
-    if (eventsParams) [out removeObjectForKey:@"count"];
+    if (eventsParams && ![@"introspect" isEqualToString:eventsParams[@"kind"]]) [out removeObjectForKey:@"count"];
     out[@"responders"] = @(answers.count);
     for (NSDictionary *r in answers) {
         [fm removeItemAtPath:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"resp-%@-%@.json", rid, r[@"pid"] ?: @""]] error:nil];
@@ -795,4 +820,24 @@ NSDictionary *HuntXGuestEventsRequestFromHost(NSString *rawSince, NSString *rawM
     if (maxEvents > 50) maxEvents = 50;
     NSDictionary *params = @{@"kind": @"events", @"since": @(since), @"max": @(maxEvents)};
     return HXGTHostRequest(maxEvents, YES, YES, preferredContainerUUID, timeout, params);
+}
+
+NSDictionary *HuntXGuestHealthFromHost(NSString *preferredContainerUUID) {
+    return HuntXGuestHealthReadDirectory(HXGTDirectory(), preferredContainerUUID);
+}
+
+NSDictionary *HuntXGuestIntrospectRequestFromHost(NSString *rawPrefix, NSString *rawMax, NSString *preferredContainerUUID, NSTimeInterval timeout) {
+    NSString *prefix = ([rawPrefix isKindOfClass:[NSString class]]) ? rawPrefix : @"";
+    NSInteger maxClasses = 200;
+    @try {
+        if ([rawMax isKindOfClass:[NSString class]] && rawMax.length > 0) {
+            maxClasses = rawMax.integerValue;
+        }
+    } @catch (NSException *e) {
+        maxClasses = 200;
+    }
+    if (maxClasses < 1) maxClasses = 1;
+    if (maxClasses > 1000) maxClasses = 1000;
+    NSDictionary *params = @{@"kind": @"introspect", @"prefix": prefix, @"max": @(maxClasses)};
+    return HXGTHostRequest(maxClasses, YES, YES, preferredContainerUUID, timeout, params);
 }

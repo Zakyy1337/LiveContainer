@@ -33,3 +33,10 @@
 - В LiveProcess хуки UIViewController записывают вызовы present/dismiss, не меняя поведение. Хранятся последние 50 событий и стек открытых модалок (верхняя последняя). Событие present содержит класс, presenter, style, а для UIAlertController — title, message, actions; для остальных контроллеров — до 30 видимых текстов в поле `texts` (через 0.3 с). Содержимое полей ввода не записывается.
 - `GET /guest/tree`: новые поля корня `modals` и `events_tail` (последние 10 событий).
 - `GET /guest/events?since=<ts>&max=50` → `{ok, events, modals, ...}`. `ts` — Unix-время в секундах (дробное); возвращаются события строго позже `since`, не больше `max` (1..50) последних.
+
+### /guest/tree телеметрия, /guest/health и /guest/introspect
+
+- Корень `GET /guest/tree` дополнен полями: `account` (best-effort через ObjC runtime + NSUserDefaults без секретов), `keyboard` (`visible`, `frame`, `top`, `ts`), `toasts` (последние 5 за 30 с), `player` (best-effort из текущей `AWEFeedViewCell` + `AVPlayerLayer`, on-demand), `heartbeat` (`main_ts`, `lag_ms`, `pid`).
+- Тосты (классы с `Toast`/`HUD`/`Tip`/`Snackbar`/`Notice`, перехват `didMoveToWindow` с pointer-кэшем классов) также пишутся в `/guest/events` как `type:"toast"`.
+- `GET /guest/health` → `{ok, alive, main_lag_ms, last_main_ts, age_s, pid, container}`: читает `heartbeat-<pid>.json` из App Group без запроса к гостю (`alive = age_s < 3 && lag_ms < 2000`).
+- `GET /guest/introspect?prefix=AWEUser&max=200` → `{ok, classes, matches:[{cls, selectors}]}`: список классов рантайма гостя и их селекторов через файловый канал (`kind:"introspect"`).
