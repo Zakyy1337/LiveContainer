@@ -110,6 +110,186 @@ static CGRect HXGTScreenFrame(UIView *view) {
     return onScreen;
 }
 
+#pragma mark - Foreground scene and hit testing (main thread)
+
+static UIWindowScene *HXGTForegroundScene(NSArray<UIWindow *> *windows) {
+    UIWindowScene *active = nil;
+    UIWindowScene *inactive = nil;
+    for (UIWindow *w in windows) {
+        @try {
+            UIWindowScene *scene = w.windowScene;
+            if (!scene) continue;
+            UISceneActivationState state = scene.activationState;
+            if (state == UISceneActivationStateForegroundActive) {
+                if (!active || w.isKeyWindow) active = scene;
+            } else if (state == UISceneActivationStateForegroundInactive) {
+                if (!inactive || w.isKeyWindow) inactive = scene;
+            }
+        } @catch (NSException *e) {
+        }
+    }
+    return active ?: inactive;
+}
+
+// windows — снизу вверх. Результат: окна текущей foreground-сцены сверху вниз.
+static NSArray<UIWindow *> *HXGTForegroundWindows(NSArray<UIWindow *> *windows) {
+    UIWindowScene *scene = HXGTForegroundScene(windows);
+    NSMutableArray<UIWindow *> *result = [NSMutableArray array];
+    for (UIWindow *w in [windows reverseObjectEnumerator]) {
+        if (!scene || w.windowScene == scene) [result addObject:w];
+    }
+    return result;
+}
+
+static BOOL HXGTEffectiveView(UIView *view) {
+    CGFloat product = 1.0;
+    NSInteger guardCount = 0;
+    for (UIView *v = view; v && guardCount < 256; v = v.superview, guardCount++) {
+        product *= v.alpha;
+        if (v.hidden) return NO;
+    }
+    return product >= 0.05;
+}
+
+static UIView *HXGTHitTestScreen(CGPoint screenPoint, NSArray<UIWindow *> *topWindows, NSMutableDictionary *cache) {
+    NSString *key = [NSString stringWithFormat:@"%.3f,%.3f", (double)screenPoint.x, (double)screenPoint.y];
+    id cached = cache[key];
+    if (cached) return (cached == [NSNull null]) ? nil : (UIView *)cached;
+
+    UIView *hit = nil;
+    for (UIWindow *w in topWindows) {
+        @try {
+            if (w.hidden || w.alpha <= 0.01 || !w.userInteractionEnabled) continue;
+            UIScreen *screen = w.screen ?: [UIScreen mainScreen];
+            CGPoint pt = [w convertPoint:screenPoint fromCoordinateSpace:screen.coordinateSpace];
+            if (![w pointInside:pt withEvent:nil]) continue;
+            hit = [w hitTest:pt withEvent:nil];
+            // Прозрачное окно (например, клавиатурное), вернувшее nil, пропускает касание ниже.
+            if (hit) break;
+        } @catch (NSException *e) {
+            hit = nil;
+        }
+    }
+    if (hit) {
+        cache[key] = hit;
+    } else {
+        cache[key] = [NSNull null];
+    }
+    return hit;
+}
+
+#pragma mark - View controllers
+
+static NSArray<UIView *> *HXGTViewChain(UIView *view) {
+    NSMutableArray<UIView *> *chain = [NSMutableArray array];
+    NSInteger guardCount = 0;
+    for (UIView *v = view; v && guardCount < 256; v = v.superview, guardCount++) {
+        [chain insertObject:v atIndex:0];
+    }
+    return chain;
+}
+
+// YES, если a рисуется выше b.
+static BOOL HXGTViewIsAbove(UIView *a, UIView *b) {
+    NSArray<UIView *> *ca = HXGTViewChain(a);
+    NSArray<UIView *> *cb = HXGTViewChain(b);
+    NSUInteger i = 0;
+    while (i < ca.count && i < cb.count && ca[i] == cb[i]) i++;
+    if (i == 0 || i >= ca.count || i >= cb.count) return NO;
+    UIView *parent = ca[i - 1];
+    UIView *a1 = ca[i];
+    UIView *b1 = cb[i];
+    if (a1.layer.zPosition != b1.layer.zPosition) return a1.layer.zPosition > b1.layer.zPosition;
+    NSArray<UIView *> *subs = parent.subviews;
+    NSUInteger ia = [subs indexOfObjectIdenticalTo:a1];
+    NSUInteger ib = [subs indexOfObjectIdenticalTo:b1];
+    if (ia == NSNotFound || ib == NSNotFound) return NO;
+    return ia > ib;
+}
+
+static BOOL HXGTControllerVisible(UIViewController *vc, UIWindow *window) {
+    if (!vc || !vc.isViewLoaded) return NO;
+    UIView *v = vc.viewIfLoaded;
+    if (!v || v.window != window) return NO;
+    return HXGTEffectiveView(v);
+}
+
+static BOOL HXGTControllerCoversScreen(UIViewController *vc, UIWindow *window) {
+    if (!HXGTControllerVisible(vc, window)) return NO;
+    CGRect sb = (window.screen ?: [UIScreen mainScreen]).bounds;
+    CGRect f = HXGTScreenFrame(vc.viewIfLoaded);
+    if (CGRectIsNull(f) || CGRectIsInfinite(f)) return NO;
+    CGRect inter = CGRectIntersection(f, sb);
+    if (CGRectIsNull(inter)) return NO;
+    return inter.size.width >= sb.size.width * 0.9 && inter.size.height >= sb.size.height * 0.8;
+}
+
+static void HXGTAddControllers(NSMutableDictionary *resp, NSArray<UIWindow *> *topWindows) {
+    resp[@"top_vc"] = [NSNull null];
+    resp[@"vc_stack"] = @[];
+    resp[@"presented"] = [NSNull null];
+    resp[@"key_window"] = [NSNull null];
+
+    NSMutableArray<NSString *> *stack = [NSMutableArray array];
+    @try {
+        UIWindow *key = nil;
+        for (UIWindow *w in topWindows) {
+            if (w.isKeyWindow && !w.hidden) { key = w; break; }
+        }
+        if (key) resp[@"key_window"] = NSStringFromClass([key class]) ?: @"";
+
+        UIWindow *window = key;
+        if (!window || !window.rootViewController) {
+            // Клавиатурное окно может не иметь rootViewController: берём окно с корнем.
+            UIWindow *fallback = nil;
+            for (UIWindow *w in topWindows) {
+                if (w.hidden || w.alpha < 0.05 || !w.rootViewController) continue;
+                if (!fallback) fallback = w;
+                if (w.windowLevel == UIWindowLevelNormal) {
+                    fallback = w;
+                    break;
+                }
+            }
+            window = fallback;
+        }
+        if (!key && window) resp[@"key_window"] = NSStringFromClass([window class]) ?: @"";
+
+        UIViewController *vc = window.rootViewController;
+        NSMutableArray<UIViewController *> *seen = [NSMutableArray array];
+        for (NSInteger step = 0; vc && step < 64; step++) {
+            if ([seen indexOfObjectIdenticalTo:vc] != NSNotFound) break;
+            [seen addObject:vc];
+            [stack addObject:NSStringFromClass([vc class]) ?: @""];
+
+            UIViewController *next = nil;
+            UIViewController *presented = vc.presentedViewController;
+            if (presented && !presented.isBeingDismissed && HXGTControllerVisible(presented, window)) {
+                next = presented;
+                resp[@"presented"] = NSStringFromClass([presented class]) ?: @"";
+            }
+            if (!next && [vc isKindOfClass:[UINavigationController class]]) {
+                UIViewController *top = ((UINavigationController *)vc).topViewController;
+                if (HXGTControllerVisible(top, window)) next = top;
+            }
+            if (!next && [vc isKindOfClass:[UITabBarController class]]) {
+                UIViewController *selected = ((UITabBarController *)vc).selectedViewController;
+                if (HXGTControllerVisible(selected, window)) next = selected;
+            }
+            if (!next) {
+                for (UIViewController *child in vc.childViewControllers) {
+                    if (!HXGTControllerCoversScreen(child, window)) continue;
+                    if (!next || HXGTViewIsAbove(child.viewIfLoaded, next.viewIfLoaded)) next = child;
+                }
+            }
+            vc = next;
+        }
+    } @catch (NSException *e) {
+    }
+    resp[@"vc_stack"] = [stack copy];
+    NSString *topClass = stack.lastObject;
+    if (topClass) resp[@"top_vc"] = topClass;
+}
+
 static BOOL HXGTIsSecure(UIView *view) {
     if ([view isKindOfClass:[UITextField class]]) {
         return ((UITextField *)view).secureTextEntry;
@@ -163,24 +343,81 @@ static void HXGTFillText(UIView *view, NSMutableDictionary *el, BOOL secure) {
 typedef struct {
     NSInteger max;
     BOOL visibleOnly;
+    BOOL onscreenOnly;
     CGRect screen;
     BOOL truncated;
     NSInteger visited;
+    NSInteger filtered;
+    // Объекты удерживаются локальными переменными HXGTDumpOnMain на всё время обхода.
+    __unsafe_unretained NSArray<UIWindow *> *topWindows;
+    __unsafe_unretained NSMutableDictionary *hitCache;
 } HXGTWalk;
 
-static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, HXGTWalk *st, NSMutableArray *out) {
+static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, CGFloat parentAlpha, HXGTWalk *st, NSMutableArray *out) {
     if (!view || depth > kHXGTMaxDepth) return;
     if (st->visited++ > 20000) { st->truncated = YES; return; }
 
     BOOL hidden = view.hidden;
     CGFloat alpha = view.alpha;
-    BOOL selfVisible = ancestorsVisible && !hidden && alpha >= 0.05;
+    CGFloat effectiveAlpha = parentAlpha * alpha;
+    BOOL selfVisible = ancestorsVisible && !hidden && alpha >= 0.05 && effectiveAlpha >= 0.05;
     CGRect frame = CGRectNull;
     @try { frame = HXGTScreenFrame(view); } @catch (NSException *e) { frame = CGRectNull; }
     BOOL hasFrame = !CGRectIsNull(frame) && !CGRectIsInfinite(frame);
     BOOL zero = !hasFrame || frame.size.width < 0.5 || frame.size.height < 0.5;
     BOOL offscreen = hasFrame && !CGRectIntersectsRect(frame, st->screen);
     BOOL emit = st->visibleOnly ? (selfVisible && !zero && !offscreen) : YES;
+
+    BOOL hittable = NO;
+    BOOL occluded = NO;
+    if (emit) {
+        @try {
+            if (hasFrame && !zero && !offscreen) {
+                CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+                // Частично видимый элемент: если центр за краем экрана, берём центр видимой части.
+                if (!CGRectContainsPoint(st->screen, center)) {
+                    CGRect visibleRect = CGRectIntersection(frame, st->screen);
+                    if (!CGRectIsNull(visibleRect) && !CGRectIsEmpty(visibleRect)) {
+                        center = CGPointMake(CGRectGetMidX(visibleRect), CGRectGetMidY(visibleRect));
+                    }
+                }
+                UIView *hit = HXGTHitTestScreen(center, st->topWindows, st->hitCache);
+                if (hit && selfVisible) {
+                    BOOL hitIsSelfOrDescendant = (hit == view) || [hit isDescendantOfView:view];
+                    BOOL hitIsAncestor = [view isDescendantOfView:hit];
+                    hittable = hitIsSelfOrDescendant || hitIsAncestor;
+                }
+                occluded = !hittable && !(hit && [view isDescendantOfView:hit]);
+            } else {
+                occluded = YES;
+            }
+        } @catch (NSException *e) {
+            hittable = NO;
+            occluded = YES;
+        }
+
+        if (st->onscreenOnly && !hittable) {
+            BOOL keepText = NO;
+            if (!occluded) {
+                @try {
+                    BOOL isText = [view isKindOfClass:[UILabel class]] ||
+                                  [view isKindOfClass:[UITextView class]] ||
+                                  [view isKindOfClass:[UITextField class]];
+                    if (!isText) {
+                        NSString *l = view.accessibilityLabel;
+                        isText = [l isKindOfClass:[NSString class]] && l.length > 0;
+                    }
+                    keepText = isText;
+                } @catch (NSException *e) {
+                    keepText = NO;
+                }
+            }
+            if (!keepText) {
+                emit = NO;
+                st->filtered++;
+            }
+        }
+    }
 
     if (emit) {
         if ((NSInteger)out.count >= st->max) {
@@ -205,6 +442,8 @@ static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, HXGT
             el[@"alpha"] = HXGTRound(alpha);
             el[@"secure"] = @(secure);
             el[@"interactive"] = @(HXGTInteractive(view));
+            el[@"hittable"] = @(hittable);
+            el[@"occluded"] = @(occluded);
             el[@"depth"] = @(depth);
             NSString *ident = nil;
             @try { ident = view.accessibilityIdentifier; } @catch (NSException *e) { ident = nil; }
@@ -222,12 +461,12 @@ static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, HXGT
     NSArray<UIView *> *subs = nil;
     @try { subs = [view.subviews copy]; } @catch (NSException *e) { subs = nil; }
     for (UIView *sub in subs) {
-        HXGTVisit(sub, depth + 1, selfVisible, st, out);
+        HXGTVisit(sub, depth + 1, selfVisible, effectiveAlpha, st, out);
         if (st->truncated && (NSInteger)out.count >= st->max) return;
     }
 }
 
-static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly) {
+static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly) {
     NSMutableDictionary *resp = [NSMutableDictionary dictionary];
     NSMutableArray *elements = [NSMutableArray array];
     UIScreen *screen = [UIScreen mainScreen];
@@ -237,18 +476,25 @@ static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly) {
     resp[@"pid"] = @(getpid());
     if (gHXGTContainerUUID.length) resp[@"container"] = gHXGTContainerUUID;
 
-    HXGTWalk st;
+    NSArray<UIWindow *> *windows = HXGTAllWindows();
+    NSArray<UIWindow *> *topWindows = HXGTForegroundWindows(windows);
+    NSMutableDictionary *hitCache = [NSMutableDictionary dictionary];
+
+    HXGTWalk st = {0};
     st.max = maxElements;
     st.visibleOnly = visibleOnly;
+    st.onscreenOnly = onscreenOnly;
+    st.topWindows = topWindows;
+    st.hitCache = hitCache;
     st.screen = sb;
     st.truncated = NO;
     st.visited = 0;
 
-    NSArray<UIWindow *> *windows = HXGTAllWindows();
+    HXGTAddControllers(resp, topWindows);
     resp[@"windows"] = @(windows.count);
     for (UIWindow *w in windows) {
         @try {
-            HXGTVisit(w, 0, YES, &st, elements);
+            HXGTVisit(w, 0, YES, 1.0, &st, elements);
         } @catch (NSException *e) {
         }
         if (st.truncated && (NSInteger)elements.count >= maxElements) break;
@@ -257,14 +503,16 @@ static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly) {
     resp[@"guest_active"] = @YES;
     resp[@"count"] = @(elements.count);
     resp[@"truncated"] = @(st.truncated);
+    resp[@"onscreen"] = @(onscreenOnly);
+    resp[@"filtered_onscreen"] = @(st.filtered);
     resp[@"elements"] = elements;
     return resp;
 }
 
-NSDictionary *HuntXGuestTreeDumpCurrentProcess(NSInteger maxElements, BOOL visibleOnly, NSTimeInterval timeout) {
+NSDictionary *HuntXGuestTreeDumpCurrentProcessOnScreen(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly, NSTimeInterval timeout) {
     if ([NSThread isMainThread]) {
         @try {
-            return HXGTDumpOnMain(maxElements, visibleOnly);
+            return HXGTDumpOnMain(maxElements, visibleOnly, onscreenOnly);
         } @catch (NSException *e) {
             return @{@"ok": @NO, @"error": @"exception", @"detail": e.reason ?: @""};
         }
@@ -275,7 +523,7 @@ NSDictionary *HuntXGuestTreeDumpCurrentProcess(NSInteger maxElements, BOOL visib
         @autoreleasepool {
             NSDictionary *r = nil;
             @try {
-                r = HXGTDumpOnMain(maxElements, visibleOnly);
+                r = HXGTDumpOnMain(maxElements, visibleOnly, onscreenOnly);
             } @catch (NSException *e) {
                 r = @{@"ok": @NO, @"error": @"exception", @"detail": e.reason ?: @""};
             }
@@ -292,6 +540,10 @@ NSDictionary *HuntXGuestTreeDumpCurrentProcess(NSInteger maxElements, BOOL visib
     @synchronized (box) {
         return box[@"r"];
     }
+}
+
+NSDictionary *HuntXGuestTreeDumpCurrentProcess(NSInteger maxElements, BOOL visibleOnly, NSTimeInterval timeout) {
+    return HuntXGuestTreeDumpCurrentProcessOnScreen(maxElements, visibleOnly, visibleOnly, timeout);
 }
 
 #pragma mark - Guest side (LiveProcess)
@@ -326,7 +578,10 @@ static void HXGTGuestPoll(NSString *dir) {
         if (maxElements < 1) maxElements = 1;
         if (maxElements > 5000) maxElements = 5000;
         BOOL visibleOnly = req[@"visible"] ? [req[@"visible"] boolValue] : YES;
-        NSMutableDictionary *resp = [HuntXGuestTreeDumpCurrentProcess(maxElements, visibleOnly, 1.5) mutableCopy];
+        BOOL onscreenOnly = visibleOnly;
+        id onscreenValue = req[@"onscreen"];
+        if ([onscreenValue isKindOfClass:[NSNumber class]]) onscreenOnly = [onscreenValue boolValue];
+        NSMutableDictionary *resp = [HuntXGuestTreeDumpCurrentProcessOnScreen(maxElements, visibleOnly, onscreenOnly, 1.5) mutableCopy];
         resp[@"id"] = rid;
         resp[@"source"] = @"liveprocess";
         NSString *safeId = [[rid componentsSeparatedByCharactersInSet:[[NSCharacterSet alphanumericCharacterSet] invertedSet]] componentsJoinedByString:@""];
@@ -360,7 +615,7 @@ void HuntXGuestTreeStart(NSString *containerUUID) {
 
 #pragma mark - Host side (LC bridge)
 
-NSDictionary *HuntXGuestTreeRequestFromHost(NSInteger maxElements, BOOL visibleOnly, NSString *preferredContainerUUID, NSTimeInterval timeout) {
+NSDictionary *HuntXGuestTreeRequestFromHostOnScreen(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly, NSString *preferredContainerUUID, NSTimeInterval timeout) {
     NSString *dir = HXGTDirectory();
     NSMutableDictionary *fail = [NSMutableDictionary dictionary];
     fail[@"ok"] = @NO;
@@ -376,7 +631,7 @@ NSDictionary *HuntXGuestTreeRequestFromHost(NSInteger maxElements, BOOL visibleO
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 
     NSString *rid = [[[NSUUID UUID] UUIDString] stringByReplacingOccurrencesOfString:@"-" withString:@""];
-    NSDictionary *req = @{@"id": rid, @"max": @(maxElements), @"visible": @(visibleOnly),
+    NSDictionary *req = @{@"id": rid, @"max": @(maxElements), @"visible": @(visibleOnly), @"onscreen": @(onscreenOnly),
                           @"ts": @([[NSDate date] timeIntervalSince1970])};
     if (!HXGTWriteJSONAtomic(req, [dir stringByAppendingPathComponent:@"request.json"])) {
         fail[@"error"] = @"request_write_failed";
@@ -431,4 +686,8 @@ NSDictionary *HuntXGuestTreeRequestFromHost(NSInteger maxElements, BOOL visibleO
         [fm removeItemAtPath:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"resp-%@-%@.json", rid, r[@"pid"] ?: @""]] error:nil];
     }
     return out;
+}
+
+NSDictionary *HuntXGuestTreeRequestFromHost(NSInteger maxElements, BOOL visibleOnly, NSString *preferredContainerUUID, NSTimeInterval timeout) {
+    return HuntXGuestTreeRequestFromHostOnScreen(maxElements, visibleOnly, visibleOnly, preferredContainerUUID, timeout);
 }

@@ -18,3 +18,7 @@ NSDictionary *HuntXGuestTreeRequestFromHost(NSInteger maxElements, BOOL visibleO
 
 /// Обход окон текущего процесса на main thread с таймаутом. Для случая, когда гость в том же процессе.
 NSDictionary *HuntXGuestTreeDumpCurrentProcess(NSInteger maxElements, BOOL visibleOnly, NSTimeInterval timeout);
+
+/// Те же запросы с явным фильтром onscreen (в старых функциях onscreen = visibleOnly).
+NSDictionary *HuntXGuestTreeRequestFromHostOnScreen(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly, NSString *preferredContainerUUID, NSTimeInterval timeout);
+NSDictionary *HuntXGuestTreeDumpCurrentProcessOnScreen(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly, NSTimeInterval timeout);

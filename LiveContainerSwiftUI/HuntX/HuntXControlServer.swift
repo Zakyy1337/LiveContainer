@@ -387,11 +387,13 @@ final class HuntXControlServer {
         case ("GET", "/guest/tree"):
             let maxElements = HuntXControlServer.guestTreeMax(queryItems["max"])
             let visibleOnly = HuntXControlServer.guestTreeVisible(queryItems["visible"])
+            let defaultOnscreen = visibleOnly ? "1" : "0"
+            let onscreenOnly = HuntXControlServer.guestTreeVisible(queryItems["onscreen"] ?? defaultOnscreen)
             let preferred = await MainActor.run { HuntXOverlayManager.shared.currentActiveDataUUID }
             // Файловый обмен с LiveProcess ждёт до ~2.5 с — не на main и не на очереди listener'а.
             let payload: [String: Any] = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let result = HuntXGuestTreeRequestFromHost(maxElements, visibleOnly, preferred, 2.5)
+                    let result = HuntXGuestTreeRequestFromHostOnScreen(maxElements, visibleOnly, onscreenOnly, preferred, 2.5)
                     continuation.resume(returning: (result as? [String: Any]) ?? ["ok": false, "error": "bad_response"])
                 }
             }
