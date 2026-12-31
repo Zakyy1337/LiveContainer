@@ -517,6 +517,32 @@ static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly, BOO
     @try { resp[@"toasts"] = HuntXGuestToastsSnapshot(); } @catch (NSException *e) { resp[@"toasts"] = @[]; }
     @try { resp[@"player"] = HuntXGuestPlayerSnapshot(topWindows) ?: [NSNull null]; } @catch (NSException *e) { resp[@"player"] = [NSNull null]; }
     @try { resp[@"heartbeat"] = HuntXGuestHeartbeatSnapshot(); } @catch (NSException *e) { resp[@"heartbeat"] = @{@"main_ts": @0, @"lag_ms": @0, @"pid": @(getpid())}; }
+    if (!HuntXGuestFlag(@"modals")) {
+        resp[@"modals"] = @[];
+        // Тосты — события type:"toast"; при выключенных модалках оставляем их, если тосты включены.
+        NSMutableArray *tail = [NSMutableArray array];
+        if (HuntXGuestFlag(@"toasts")) {
+            for (NSDictionary *ev in (resp[@"events_tail"] ?: @[])) {
+                if ([ev isKindOfClass:[NSDictionary class]] && [ev[@"type"] isEqualToString:@"toast"]) [tail addObject:ev];
+            }
+        }
+        resp[@"events_tail"] = tail;
+    } else if (!HuntXGuestFlag(@"toasts")) {
+        NSMutableArray *tail = [NSMutableArray array];
+        for (NSDictionary *ev in (resp[@"events_tail"] ?: @[])) {
+            if ([ev isKindOfClass:[NSDictionary class]] && [ev[@"type"] isEqualToString:@"toast"]) continue;
+            [tail addObject:ev];
+        }
+        resp[@"events_tail"] = tail;
+    }
+    @try {
+        NSDictionary *fs = HuntXGuestFlagsSnapshot();
+        resp[@"flags"] = fs[@"flags"] ?: @{};
+        resp[@"flags_ts"] = fs[@"flags_ts"] ?: @0;
+        resp[@"flags_startup"] = fs[@"flags_startup"] ?: @{};
+        resp[@"restart_required"] = fs[@"restart_required"] ?: @[];
+    } @catch (NSException *e) {
+    }
     resp[@"onscreen"] = @(onscreenOnly);
     resp[@"filtered_onscreen"] = @(st.filtered);
     resp[@"elements"] = elements;
@@ -575,6 +601,25 @@ static void HXGTCleanupOld(NSString *dir) {
 
 static NSDictionary *HXGTEventsOnMain(double since, NSInteger maxEvents) {
     NSMutableDictionary *result = [HuntXGuestEventsResponse(since, maxEvents) mutableCopy];
+    // hun116: фильтр по флагам modals/toasts.
+    @try {
+        BOOL modalsOn = HuntXGuestFlag(@"modals");
+        BOOL toastsOn = HuntXGuestFlag(@"toasts");
+        if (!modalsOn) result[@"modals"] = @[];
+        if (!modalsOn || !toastsOn) {
+            NSMutableArray *keep = [NSMutableArray array];
+            for (NSDictionary *ev in (result[@"events"] ?: @[])) {
+                BOOL isToast = [ev isKindOfClass:[NSDictionary class]] && [ev[@"type"] isKindOfClass:[NSString class]] && [ev[@"type"] isEqualToString:@"toast"];
+                if (isToast ? !toastsOn : !modalsOn) continue;
+                [keep addObject:ev];
+            }
+            result[@"events"] = keep;
+        }
+        NSDictionary *fs = HuntXGuestFlagsSnapshot();
+        result[@"flags"] = fs[@"flags"] ?: @{};
+        result[@"flags_ts"] = fs[@"flags_ts"] ?: @0;
+    } @catch (NSException *e) {
+    }
     result[@"bundle"] = [NSBundle mainBundle].bundleIdentifier ?: @"";
     result[@"pid"] = @(getpid());
     if (gHXGTContainerUUID.length) result[@"container"] = gHXGTContainerUUID;
@@ -618,6 +663,7 @@ static void HXGTGuestPoll(NSString *dir) {
     static NSString *lastId = nil;
     static NSUInteger ticks = 0;
     @try {
+        HuntXGuestFlagsReload(dir, NO);
         if ((ticks++ % 250) == 0) HXGTCleanupOld(dir);
         NSDictionary *req = HXGTReadJSON([dir stringByAppendingPathComponent:@"request.json"]);
         NSString *rid = req[@"id"];
@@ -675,9 +721,16 @@ void HuntXGuestTreeStart(NSString *containerUUID) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         gHXGTContainerUUID = [containerUUID copy];
+        // hun116: флаги читаются до установки хуков.
         @try {
-            HuntXGuestModalsInstall();
+            HuntXGuestFlagsStartup(HXGTDirectory());
         } @catch (NSException *e) {
+        }
+        if (HuntXGuestFlag(@"modals")) {
+            @try {
+                HuntXGuestModalsInstall();
+            } @catch (NSException *e) {
+            }
         }
         @try {
             HuntXGuestTelemetryStart(containerUUID, HXGTDirectory());
@@ -823,7 +876,23 @@ NSDictionary *HuntXGuestEventsRequestFromHost(NSString *rawSince, NSString *rawM
 }
 
 NSDictionary *HuntXGuestHealthFromHost(NSString *preferredContainerUUID) {
-    return HuntXGuestHealthReadDirectory(HXGTDirectory(), preferredContainerUUID);
+    NSDictionary *h = HuntXGuestHealthReadDirectory(HXGTDirectory(), preferredContainerUUID);
+    NSMutableDictionary *out = [h isKindOfClass:[NSDictionary class]] ? [h mutableCopy] : [NSMutableDictionary dictionary];
+    @try {
+        NSDictionary *f = HuntXGuestFlagsHostRead(HXGTDirectory());
+        out[@"flags"] = f[@"flags"] ?: @{};
+        out[@"flags_ts"] = f[@"flags_ts"] ?: @0;
+    } @catch (NSException *e) {
+    }
+    return out;
+}
+
+NSDictionary *HuntXGuestFlagsFromHost(void) {
+    return HuntXGuestFlagsHostRead(HXGTDirectory());
+}
+
+NSDictionary *HuntXGuestFlagsMergeFromHost(NSDictionary *partial) {
+    return HuntXGuestFlagsHostMerge(HXGTDirectory(), partial);
 }
 
 NSDictionary *HuntXGuestIntrospectRequestFromHost(NSString *rawPrefix, NSString *rawMax, NSString *preferredContainerUUID, NSTimeInterval timeout) {

@@ -6,6 +6,7 @@
 //
 
 #import "HuntXGuestModals.h"
+#import "HuntXGuestTelemetry.h"
 #import "utils.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -156,6 +157,7 @@ static UIViewController *HXGMDismissTarget(UIViewController *vc) {
 
 static void HXGMRecordPresent(UIViewController *presenter, UIViewController *vc) {
     if (!vc) return;
+    if (!HuntXGuestFlag(@"modals")) return;
     BOOL isAlert = [vc isKindOfClass:[UIAlertController class]];
     NSMutableDictionary *event = [NSMutableDictionary dictionary];
     event[@"ts"] = @([[NSDate date] timeIntervalSince1970]);
@@ -190,6 +192,7 @@ static void HXGMRecordPresent(UIViewController *presenter, UIViewController *vc)
 
 static void HXGMRecordDismiss(UIViewController *target) {
     if (!target) return;
+    if (!HuntXGuestFlag(@"modals")) return;
     HXGMAppend([@{@"ts": @([[NSDate date] timeIntervalSince1970]),
                   @"type": @"dismiss",
                   @"vc_class": HXGMClass(target)} mutableCopy]);
@@ -288,6 +291,7 @@ static NSDictionary *HXGMCopyEvent(NSDictionary *event) {
 }
 
 NSArray *HuntXGuestModalsSnapshot(void) {
+    if (!HuntXGuestFlag(@"modals")) return @[];
     NSMutableArray *result = [NSMutableArray array];
     @try {
         if (!gHXGMModals) return result;

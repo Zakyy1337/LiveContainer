@@ -426,6 +426,30 @@ final class HuntXControlServer {
             let ok: Bool = (payload["ok"] as? NSNumber)?.boolValue ?? false
             sendJSON(connection: connection, status: ok ? 200 : 503, reason: ok ? "OK" : "Service Unavailable", body: payload)
 
+        case ("GET", "/guest/flags"), ("POST", "/guest/flags"):
+            // hun116: рантайм-флаги телеметрии гостя. Файл в App Group, перезапуск не нужен (кроме хуков, выключенных при старте).
+            let isPost: Bool = (method == "POST")
+            let partial: [String: Any] = json
+            let bodyEmpty: Bool = bodyData.isEmpty
+            let payload: [String: Any] = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result: Any?
+                    if isPost {
+                        if bodyEmpty {
+                            result = ["ok": false, "error": "empty_body"]
+                        } else {
+                            result = HuntXGuestFlagsMergeFromHost(partial)
+                        }
+                    } else {
+                        result = HuntXGuestFlagsFromHost()
+                    }
+                    continuation.resume(returning: (result as? [String: Any]) ?? ["ok": false, "error": "bad_response"])
+                }
+            }
+            let ok: Bool = (payload["ok"] as? NSNumber)?.boolValue ?? false
+            let badReq: Bool = ["empty_body", "bad_body"].contains((payload["error"] as? String) ?? "")
+            sendJSON(connection: connection, status: ok ? 200 : (badReq ? 400 : 503), reason: ok ? "OK" : (badReq ? "Bad Request" : "Service Unavailable"), body: payload)
+
         case ("GET", "/guest/introspect"):
             let rawPrefix: String = queryItems["prefix"] ?? ""
             let rawMax: String = queryItems["max"] ?? ""
@@ -438,7 +462,9 @@ final class HuntXControlServer {
                 }
             }
             let ok: Bool = (payload["ok"] as? NSNumber)?.boolValue ?? false
-            sendJSON(connection: connection, status: ok ? 200 : 503, reason: ok ? "OK" : "Service Unavailable", body: payload)
+            // hun116: introspect выключен флагом — это не ошибка моста.
+            let disabledByFlag: Bool = ((payload["error"] as? String) ?? "") == "disabled_by_flag"
+            sendJSON(connection: connection, status: (ok || disabledByFlag) ? 200 : 503, reason: (ok || disabledByFlag) ? "OK" : "Service Unavailable", body: payload)
 
         case ("POST", "/keyboard/dismiss"):
             await MainActor.run {

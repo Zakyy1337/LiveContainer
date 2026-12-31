@@ -31,3 +31,7 @@ NSDictionary *HuntXGuestHealthFromHost(NSString *preferredContainerUUID);
 
 /// GET /guest/introspect?prefix=AWEUser&max=200 — список классов и селекторов рантайма гостя.
 NSDictionary *HuntXGuestIntrospectRequestFromHost(NSString *rawPrefix, NSString *rawMax, NSString *preferredContainerUUID, NSTimeInterval timeout);
+
+/// hun116: GET/POST /guest/flags — флаги телеметрии гостя (файл в App Group, без запроса к гостю).
+NSDictionary *HuntXGuestFlagsFromHost(void);
+NSDictionary *HuntXGuestFlagsMergeFromHost(NSDictionary *partial);

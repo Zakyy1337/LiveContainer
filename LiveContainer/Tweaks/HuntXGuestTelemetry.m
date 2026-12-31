@@ -99,6 +99,241 @@ __attribute__((unused)) static NSNumber *HXTMSafeCallBool(id target, const char 
     }
 }
 
+#pragma mark - 0. Runtime flags (hun116)
+
+// Флаги телеметрии гостя: <App Group>/LiveContainer/HuntXGuestTree/guest_flags.json.
+// Пишет мост (POST /guest/flags), гость перечитывает по mtime не чаще раза в секунду на poll-очереди.
+// Неизвестные ключи игнорируются, битый JSON или нет файла -> дефолты.
+
+static NSDictionary<NSString *, NSNumber *> *HXFLDefaults(void) {
+    static NSDictionary<NSString *, NSNumber *> *defs = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        defs = @{
+            @"tree_account": @YES,
+            @"account_runtime": @NO,
+            @"player": @YES,
+            @"player_avplayer": @YES,
+            @"player_progressbar": @YES,
+            @"player_ttplayer_layers": @NO,
+            @"player_model_getters": @NO,
+            @"toasts": @YES,
+            @"keyboard": @YES,
+            @"heartbeat": @YES,
+            @"modals": @YES,
+            @"introspect": @NO
+        };
+    });
+    return defs;
+}
+
+static NSArray<NSString *> *HXFLStartupKeys(void) {
+    return @[@"toasts", @"modals", @"keyboard", @"heartbeat"];
+}
+
+static NSObject *gHXFLLock = nil;
+static NSDictionary<NSString *, NSNumber *> *gHXFLFlags = nil;   // действующие значения
+static NSDictionary<NSString *, NSNumber *> *gHXFLStartup = nil; // значения на момент старта гостя
+static double gHXFLTs = 0.0;          // mtime файла (0 — файла нет)
+static double gHXFLLastCheck = 0.0;
+static NSString *gHXFLDir = nil;
+static BOOL gHXFLStartupDone = NO;
+
+static void HXFLEnsureLock(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ gHXFLLock = [NSObject new]; });
+}
+
+static NSNumber *HXFLCoerceBool(id v) {
+    if ([v isKindOfClass:[NSNumber class]]) return @([(NSNumber *)v boolValue]);
+    if ([v isKindOfClass:[NSString class]]) {
+        NSString *s = [[(NSString *)v lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if ([s isEqualToString:@"1"] || [s isEqualToString:@"true"] || [s isEqualToString:@"yes"] || [s isEqualToString:@"on"]) return @YES;
+        if ([s isEqualToString:@"0"] || [s isEqualToString:@"false"] || [s isEqualToString:@"no"] || [s isEqualToString:@"off"]) return @NO;
+    }
+    return nil;
+}
+
+/// Читает файл и накладывает известные ключи на дефолты. exists/tsOut — про файл.
+static NSDictionary<NSString *, NSNumber *> *HXFLReadFile(NSString *dir, BOOL *existsOut, double *tsOut, BOOL *brokenOut) {
+    NSMutableDictionary<NSString *, NSNumber *> *flags = [HXFLDefaults() mutableCopy];
+    if (existsOut) *existsOut = NO;
+    if (tsOut) *tsOut = 0.0;
+    if (brokenOut) *brokenOut = NO;
+    if (!dir.length) return flags;
+    @try {
+        NSString *path = [dir stringByAppendingPathComponent:@"guest_flags.json"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path]) return flags;
+        if (existsOut) *existsOut = YES;
+        NSDate *mod = [[fm attributesOfItemAtPath:path error:nil] fileModificationDate];
+        if (tsOut && mod) *tsOut = [mod timeIntervalSince1970];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        id obj = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![obj isKindOfClass:[NSDictionary class]]) {
+            if (brokenOut) *brokenOut = YES;
+            return flags;
+        }
+        NSDictionary *d = (NSDictionary *)obj;
+        // Допускаем и обёртку {"flags": {...}}.
+        if ([d[@"flags"] isKindOfClass:[NSDictionary class]]) d = d[@"flags"];
+        for (NSString *key in HXFLDefaults()) {
+            NSNumber *b = HXFLCoerceBool(d[key]);
+            if (b) flags[key] = b;
+        }
+    } @catch (NSException *e) {
+        if (brokenOut) *brokenOut = YES;
+        return [HXFLDefaults() mutableCopy];
+    }
+    return flags;
+}
+
+void HuntXGuestFlagsReload(NSString *ipcDirectory, BOOL force) {
+    HXFLEnsureLock();
+    double now = [[NSDate date] timeIntervalSince1970];
+    @synchronized (gHXFLLock) {
+        if (ipcDirectory.length) gHXFLDir = [ipcDirectory copy];
+        if (!force && gHXFLFlags && (now - gHXFLLastCheck) < 1.0) return;
+        gHXFLLastCheck = now;
+    }
+    NSString *dir = nil;
+    @synchronized (gHXFLLock) { dir = gHXFLDir; }
+    BOOL exists = NO;
+    double ts = 0.0;
+    NSDictionary *flags = HXFLReadFile(dir, &exists, &ts, NULL);
+    @synchronized (gHXFLLock) {
+        gHXFLFlags = [flags copy];
+        gHXFLTs = ts;
+        if (!gHXFLStartup) gHXFLStartup = [flags copy];
+    }
+}
+
+void HuntXGuestFlagsStartup(NSString *ipcDirectory) {
+    HuntXGuestFlagsReload(ipcDirectory, YES);
+    HXFLEnsureLock();
+    @synchronized (gHXFLLock) {
+        gHXFLStartupDone = YES;
+        if (!gHXFLStartup) gHXFLStartup = [HXFLDefaults() copy];
+    }
+}
+
+BOOL HuntXGuestFlag(NSString *name) {
+    if (![name isKindOfClass:[NSString class]]) return NO;
+    HXFLEnsureLock();
+    NSNumber *v = nil;
+    @synchronized (gHXFLLock) {
+        v = gHXFLFlags[name];
+    }
+    if (!v) v = HXFLDefaults()[name];
+    return v ? [v boolValue] : NO;
+}
+
+/// Значение флага на момент старта гостя (для хуков, которые ставятся только при запуске).
+static BOOL HXFLStartupFlag(NSString *name) {
+    HXFLEnsureLock();
+    NSNumber *v = nil;
+    @synchronized (gHXFLLock) {
+        v = (gHXFLStartup ?: gHXFLFlags)[name];
+    }
+    if (!v) v = HXFLDefaults()[name];
+    return v ? [v boolValue] : NO;
+}
+
+NSDictionary *HuntXGuestFlagsSnapshot(void) {
+    HXFLEnsureLock();
+    NSDictionary *flags = nil;
+    NSDictionary *startup = nil;
+    double ts = 0.0;
+    @synchronized (gHXFLLock) {
+        flags = gHXFLFlags;
+        startup = gHXFLStartup;
+        ts = gHXFLTs;
+    }
+    if (!flags) flags = HXFLDefaults();
+    NSMutableArray *pending = [NSMutableArray array];
+    if (startup) {
+        for (NSString *k in HXFLStartupKeys()) {
+            if ([flags[k] boolValue] != [startup[k] boolValue]) [pending addObject:k];
+        }
+    }
+    return @{
+        @"flags": flags,
+        @"flags_ts": @(ts),
+        @"flags_startup": startup ?: flags,
+        @"restart_required": pending
+    };
+}
+
+static NSDictionary *HXFLHostPayload(NSString *dir) {
+    BOOL exists = NO;
+    double ts = 0.0;
+    BOOL broken = NO;
+    NSDictionary *flags = HXFLReadFile(dir, &exists, &ts, &broken);
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    out[@"ok"] = @YES;
+    out[@"flags"] = flags;
+    out[@"defaults"] = HXFLDefaults();
+    out[@"flags_ts"] = @(ts);
+    out[@"file_exists"] = @(exists);
+    if (broken) out[@"file_broken"] = @YES;
+    out[@"startup_only"] = HXFLStartupKeys();
+    out[@"restart_note"] = @"toasts/modals/keyboard/heartbeat: включение хука, выключенного при старте, действует после перезапуска слота; выключение действует сразу.";
+    if (!dir.length) {
+        out[@"ok"] = @NO;
+        out[@"error"] = @"app_group_unavailable";
+    }
+    return out;
+}
+
+NSDictionary *HuntXGuestFlagsHostRead(NSString *ipcDirectory) {
+    return HXFLHostPayload(ipcDirectory);
+}
+
+NSDictionary *HuntXGuestFlagsHostMerge(NSString *ipcDirectory, NSDictionary *partial) {
+    if (!ipcDirectory.length) {
+        return @{@"ok": @NO, @"error": @"app_group_unavailable", @"flags": HXFLDefaults(), @"defaults": HXFLDefaults()};
+    }
+    if (![partial isKindOfClass:[NSDictionary class]]) {
+        return @{@"ok": @NO, @"error": @"bad_body", @"flags": HXFLDefaults(), @"defaults": HXFLDefaults()};
+    }
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:ipcDirectory withIntermediateDirectories:YES attributes:nil error:nil];
+        BOOL exists = NO;
+        NSMutableDictionary *flags = [HXFLReadFile(ipcDirectory, &exists, NULL, NULL) mutableCopy];
+        NSDictionary *src = partial;
+        if ([partial[@"flags"] isKindOfClass:[NSDictionary class]]) src = partial[@"flags"];
+        BOOL reset = [HXFLCoerceBool(partial[@"reset"]) boolValue];
+        if (reset) flags = [HXFLDefaults() mutableCopy];
+        NSMutableArray *applied = [NSMutableArray array];
+        NSMutableArray *ignored = [NSMutableArray array];
+        for (id key in src) {
+            if (![key isKindOfClass:[NSString class]]) continue;
+            if ([key isEqualToString:@"flags"] || [key isEqualToString:@"reset"]) continue;
+            if (!HXFLDefaults()[key]) { [ignored addObject:key]; continue; }
+            NSNumber *b = HXFLCoerceBool(src[key]);
+            if (!b) { [ignored addObject:key]; continue; }
+            flags[key] = b;
+            [applied addObject:key];
+        }
+        NSData *data = [NSJSONSerialization dataWithJSONObject:flags options:NSJSONWritingPrettyPrinted error:nil];
+        NSString *path = [ipcDirectory stringByAppendingPathComponent:@"guest_flags.json"];
+        if (!data || ![data writeToFile:path options:NSDataWritingAtomic error:nil]) {
+            NSMutableDictionary *fail = [HXFLHostPayload(ipcDirectory) mutableCopy];
+            fail[@"ok"] = @NO;
+            fail[@"error"] = @"write_failed";
+            return fail;
+        }
+        NSMutableDictionary *out = [HXFLHostPayload(ipcDirectory) mutableCopy];
+        out[@"applied"] = applied;
+        out[@"ignored"] = ignored;
+        out[@"reset"] = @(reset);
+        return out;
+    } @catch (NSException *e) {
+        return @{@"ok": @NO, @"error": @"exception", @"flags": HXFLDefaults(), @"defaults": HXFLDefaults()};
+    }
+}
+
 #pragma mark - 1. Account (best-effort)
 
 // hun115: опрос синглтонов TikTok через runtime убран — вызов +sharedInstance/-currentUser
@@ -143,11 +378,149 @@ static id HXTMAccountFromDefaults(void) {
     return [NSNull null];
 }
 
+// hun116: старый runtime-опрос аккаунта, возвращён под флагом account_runtime (off). Выполняется только в фоне.
+static NSArray<NSString *> *HXTMAccountCandidateClassNames(void) {
+    static NSArray<NSString *> *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableArray<NSString *> *list = [NSMutableArray arrayWithArray:@[
+            @"TTAccountManager", @"TTAccountService",
+            @"TTKAccountManager", @"TTKAccountService", @"TTKUserService",
+            @"AWEUserService", @"AWEUserManager", @"AWEAccountManager", @"AWEUserCenter", @"AWEPassportService",
+            @"BDAccountManager", @"BDAccountService", @"BDPassportManager",
+            @"IESAccountManager", @"IESAccountService"
+        ]];
+        unsigned int count = 0;
+        Class *classes = objc_copyClassList(&count);
+        if (classes) {
+            @try {
+                const char *prefixes[] = {"TTAccount", "AWEUserService", "AWEUserManager", "AWEAccount",
+                                          "TTKAccount", "BDAccount", "IESAccount"};
+                const char *suffixes[] = {"Manager", "Service", "Center", "Store", "Context"};
+                for (unsigned int i = 0; i < count && list.count < 45; i++) {
+                    const char *name = class_getName(classes[i]);
+                    if (!name) continue;
+                    BOOL matchedPrefix = NO;
+                    for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
+                        if (strncmp(name, prefixes[p], strlen(prefixes[p])) == 0) {
+                            matchedPrefix = YES;
+                            break;
+                        }
+                    }
+                    if (!matchedPrefix) continue;
+                    if (strstr(name, "View") || strstr(name, "Controller") || strstr(name, "Cell") ||
+                        strstr(name, "Test") || strstr(name, "Mock") || strstr(name, "Request") ||
+                        strstr(name, "Response") || strstr(name, "Error") || strstr(name, "Tracker")) {
+                        continue;
+                    }
+                    size_t nlen = strlen(name);
+                    BOOL matchedSuffix = NO;
+                    for (size_t s = 0; s < sizeof(suffixes) / sizeof(suffixes[0]); s++) {
+                        size_t slen = strlen(suffixes[s]);
+                        if (nlen >= slen && strcmp(name + nlen - slen, suffixes[s]) == 0) {
+                            matchedSuffix = YES;
+                            break;
+                        }
+                    }
+                    if (!matchedSuffix) continue;
+                    NSString *ns = @(name);
+                    if (![list containsObject:ns]) [list addObject:ns];
+                }
+            } @catch (NSException *e) {
+            } @finally {
+                free(classes);
+            }
+        }
+        cached = [list copy];
+    });
+    return cached;
+}
+
+static id HXTMAccountFromRuntime(void) {
+    @try {
+        const char *singletonSels[] = {"sharedInstance", "defaultService", "sharedManager", "sharedService", "defaultManager", "shared"};
+        const char *userSels[] = {"currentUser", "currentUserModel", "user", "userModel", "currentAccount", "accountUser"};
+        const char *loginSels[] = {"isLogin", "isLoggedIn", "hasLogin"};
+        const char *uidSels[] = {"userID", "userId", "uid", "accountID"};
+        const char *handleSels[] = {"uniqueID", "uniqueId", "shortID", "shortId", "handle", "username", "userName"};
+        const char *nickSels[] = {"nickname", "nickName", "displayName", "name"};
+
+        for (NSString *clsName in HXTMAccountCandidateClassNames()) {
+            Class cls = objc_lookUpClass(clsName.UTF8String);
+            if (!cls) continue;
+
+            NSMutableArray *targets = [NSMutableArray arrayWithObject:cls];
+            for (size_t i = 0; i < sizeof(singletonSels) / sizeof(singletonSels[0]); i++) {
+                id inst = HXTMSafeCallId(cls, singletonSels[i]);
+                if (inst && ![targets containsObject:inst]) {
+                    [targets addObject:inst];
+                    break;
+                }
+            }
+
+            for (id target in targets) {
+                NSNumber *loggedIn = nil;
+                for (size_t i = 0; i < sizeof(loginSels) / sizeof(loginSels[0]); i++) {
+                    loggedIn = HXTMSafeCallBool(target, loginSels[i]);
+                    if (loggedIn) break;
+                }
+
+                id model = nil;
+                for (size_t i = 0; i < sizeof(userSels) / sizeof(userSels[0]); i++) {
+                    model = HXTMSafeCallId(target, userSels[i]);
+                    if (model) break;
+                }
+
+                NSString *uid = nil;
+                NSString *handle = nil;
+                NSString *nickname = nil;
+                if (model) {
+                    if (!loggedIn) {
+                        for (size_t i = 0; i < sizeof(loginSels) / sizeof(loginSels[0]); i++) {
+                            loggedIn = HXTMSafeCallBool(model, loginSels[i]);
+                            if (loggedIn) break;
+                        }
+                    }
+                    for (size_t i = 0; i < sizeof(uidSels) / sizeof(uidSels[0]); i++) {
+                        uid = HXTMStringOrNumber(HXTMSafeCallId(model, uidSels[i]), 64);
+                        if (uid.length) break;
+                    }
+                    for (size_t i = 0; i < sizeof(handleSels) / sizeof(handleSels[0]); i++) {
+                        handle = HXTMStringOrNumber(HXTMSafeCallId(model, handleSels[i]), 64);
+                        if (handle.length) break;
+                    }
+                    for (size_t i = 0; i < sizeof(nickSels) / sizeof(nickSels[0]); i++) {
+                        nickname = HXTMStringOrNumber(HXTMSafeCallId(model, nickSels[i]), 100);
+                        if (nickname.length) break;
+                    }
+                }
+
+                if (uid.length || handle.length || nickname.length || loggedIn) {
+                    if (!loggedIn && (uid.length || handle.length)) loggedIn = @YES;
+                    return @{
+                        @"logged_in": loggedIn ?: (id)[NSNull null],
+                        @"uid": uid ?: (id)[NSNull null],
+                        @"handle": handle ?: (id)[NSNull null],
+                        @"nickname": nickname ?: (id)[NSNull null],
+                        @"source": [NSString stringWithFormat:@"runtime:%@", clsName]
+                    };
+                }
+            }
+        }
+    } @catch (NSException *e) {
+    }
+    return nil;
+}
+
+
 static id gHXAcctCache = nil;
 static double gHXAcctTs = 0.0;
 static BOOL gHXAcctBusy = NO;
 
 id HuntXGuestAccountSnapshot(void) {
+    BOOL wantDefaults = HuntXGuestFlag(@"tree_account");
+    BOOL wantRuntime = HuntXGuestFlag(@"account_runtime");
+    if (!wantDefaults && !wantRuntime) return [NSNull null];
     static NSObject *lock = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ lock = [NSObject new]; });
@@ -161,7 +534,12 @@ id HuntXGuestAccountSnapshot(void) {
     if (kick) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             id r = nil;
-            @try { r = HXTMAccountFromDefaults(); } @catch (NSException *e) { r = nil; }
+            if (wantRuntime) {
+                @try { r = HXTMAccountFromRuntime(); } @catch (NSException *e) { r = nil; }
+            }
+            if ((!r || r == [NSNull null]) && wantDefaults) {
+                @try { r = HXTMAccountFromDefaults(); } @catch (NSException *e) { r = nil; }
+            }
             @synchronized (lock) {
                 gHXAcctCache = r;
                 gHXAcctTs = [[NSDate date] timeIntervalSince1970];
@@ -207,6 +585,15 @@ static void HXTMInstallKeyboardObservers(void) {
 }
 
 NSDictionary *HuntXGuestKeyboardSnapshot(void) {
+    if (!HuntXGuestFlag(@"keyboard")) {
+        return @{
+            @"visible": @NO,
+            @"frame": @{@"x": @0, @"y": @0, @"w": @0, @"h": @0},
+            @"top": [NSNull null],
+            @"ts": @0,
+            @"disabled": @YES
+        };
+    }
     CGRect f = gHXKBVisible ? gHXKBFrame : CGRectZero;
     return @{
         @"visible": @(gHXKBVisible),
@@ -269,6 +656,7 @@ static void HXTMCollectToastLabels(UIView *view, NSMutableArray<NSString *> *out
 }
 
 static void HXTMRecordToast(UIView *view) {
+    if (!HuntXGuestFlag(@"toasts")) return;
     if (!view || !view.window) return;
     NSMutableArray<NSString *> *labels = [NSMutableArray array];
     NSInteger visited = 0;
@@ -306,6 +694,7 @@ static void HXTMRecordToast(UIView *view) {
 
 - (void)hxgt_didMoveToWindow {
     [self hxgt_didMoveToWindow];
+    if (!HuntXGuestFlag(@"toasts")) return;
     if (!self.window || ![NSThread isMainThread]) return;
     if (!HXTMIsToastClass(object_getClass(self))) return;
     @try {
@@ -347,6 +736,7 @@ static void HXTMInstallToastHook(void) {
 }
 
 NSArray *HuntXGuestToastsSnapshot(void) {
+    if (!HuntXGuestFlag(@"toasts")) return @[];
     NSMutableArray *result = [NSMutableArray array];
     @try {
         double cutoff = [[NSDate date] timeIntervalSince1970] - 30.0;
@@ -474,7 +864,229 @@ static void HXTMScanFeedCell(UIView *view, NSString **authorOut, NSString **desc
     }
 }
 
+#pragma mark - 4b. Progress bar strategy (hun116)
+
+// Только чтение свойств UIKit: class name, hidden, alpha, UISlider.value/minimumValue/maximumValue, UILabel.text.
+// Никаких вызовов селекторов у объектов TikTok.
+
+static BOOL HXTMClassNameContains(id obj, const char *needle) {
+    if (!obj || !needle) return NO;
+    const char *name = class_getName(object_getClass(obj));
+    return name && strstr(name, needle) != NULL;
+}
+
+static BOOL HXTMViewChainVisible(UIView *view, UIView *stopAt) {
+    UIView *cur = view;
+    for (int i = 0; cur && i < 64; i++, cur = cur.superview) {
+        if (cur.hidden || cur.alpha < 0.05) return NO;
+        if (cur == stopAt) break;
+    }
+    return view.window != nil;
+}
+
+static UIView *HXTMFindViewByClassPart(UIView *view, const char *part, BOOL requireVisible, NSInteger depth, NSInteger *visited) {
+    if (!view || depth > 40 || *visited >= 2500) return nil;
+    (*visited)++;
+    if (requireVisible && (view.hidden || view.alpha < 0.05)) return nil;
+    if (HXTMClassNameContains(view, part)) return view;
+    NSArray<UIView *> *subs = [view.subviews copy];
+    for (UIView *sub in subs) {
+        UIView *found = HXTMFindViewByClassPart(sub, part, requireVisible, depth + 1, visited);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UISlider *HXTMFindSlider(UIView *view, NSInteger depth, NSInteger *visited) {
+    if (!view || depth > 16 || *visited >= 300) return nil;
+    (*visited)++;
+    if ([view isKindOfClass:[UISlider class]]) return (UISlider *)view;
+    NSArray<UIView *> *subs = [view.subviews copy];
+    for (UIView *sub in subs) {
+        UISlider *s = HXTMFindSlider(sub, depth + 1, visited);
+        if (s) return s;
+    }
+    return nil;
+}
+
+// "m:ss" -> секунды, иначе -1.
+static double HXTMParseClock(NSString *s) {
+    if (![s isKindOfClass:[NSString class]]) return -1.0;
+    NSString *t = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSArray<NSString *> *parts = [t componentsSeparatedByString:@":"];
+    if (parts.count < 2 || parts.count > 3) return -1.0;
+    double total = 0.0;
+    for (NSString *p in parts) {
+        if (p.length == 0 || p.length > 2) return -1.0;
+        for (NSUInteger i = 0; i < p.length; i++) {
+            unichar c = [p characterAtIndex:i];
+            if (c < '0' || c > '9') return -1.0;
+        }
+        total = total * 60.0 + (double)[p integerValue];
+    }
+    return total;
+}
+
+// Ищет UILabel с текстом "m:ss / m:ss" (или "m:ss/m:ss").
+static BOOL HXTMFindTimeLabel(UIView *view, double *posOut, double *durOut, NSInteger depth, NSInteger *visited) {
+    if (!view || depth > 16 || *visited >= 400) return NO;
+    (*visited)++;
+    if (view.hidden || view.alpha < 0.05) return NO;
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)view).text;
+        if ([t isKindOfClass:[NSString class]] && t.length <= 20 && [t rangeOfString:@"/"].location != NSNotFound) {
+            NSArray<NSString *> *halves = [t componentsSeparatedByString:@"/"];
+            if (halves.count == 2) {
+                double p = HXTMParseClock(halves[0]);
+                double d = HXTMParseClock(halves[1]);
+                if (p >= 0.0 && d > 0.0) {
+                    *posOut = p;
+                    *durOut = d;
+                    return YES;
+                }
+            }
+        }
+    }
+    NSArray<UIView *> *subs = [view.subviews copy];
+    for (UIView *sub in subs) {
+        if (HXTMFindTimeLabel(sub, posOut, durOut, depth + 1, visited)) return YES;
+    }
+    return NO;
+}
+
+static void HXTMCollectTTPlayerLayers(UIView *view, NSMutableArray *out, NSInteger depth, NSInteger *visited) {
+    if (!view || depth > 40 || *visited >= 2500 || out.count >= 8) return;
+    (*visited)++;
+    if (HXTMClassNameContains(view, "TTPlayerView") || HXTMClassNameContains(view, "TTKFeedPlayerContainerView")) {
+        NSMutableArray *layers = [NSMutableArray array];
+        CALayer *root = view.layer;
+        if (root) {
+            [layers addObject:NSStringFromClass([root class]) ?: @""];
+            for (CALayer *sub in [root.sublayers copy]) {
+                if (layers.count >= 12) break;
+                [layers addObject:NSStringFromClass([sub class]) ?: @""];
+                for (CALayer *sub2 in [sub.sublayers copy]) {
+                    if (layers.count >= 12) break;
+                    [layers addObject:[@"  " stringByAppendingString:(NSStringFromClass([sub2 class]) ?: @"")]];
+                }
+            }
+        }
+        [out addObject:@{@"view": NSStringFromClass([view class]) ?: @"", @"layers": layers}];
+    }
+    NSArray<UIView *> *subs = [view.subviews copy];
+    for (UIView *sub in subs) {
+        HXTMCollectTTPlayerLayers(sub, out, depth + 1, visited);
+        if (out.count >= 8) break;
+    }
+}
+
+// Состояние progress bar между вызовами (только main thread).
+static NSString *gHXPBKey = nil;
+static double gHXPBLastProgress = -1.0;
+static double gHXPBWatched = 0.0;
+static double gHXPBLastTs = 0.0;
+static BOOL gHXPBLastPlaying = NO;
+
+/// Заполняет out данными progress bar. Возвращает YES, если progress bar найден.
+static BOOL HXTMProgressBarFill(UIView *cell, NSArray *topWindows, NSString *identity, NSMutableDictionary *out) {
+    NSInteger v1 = 0;
+    UIView *bar = HXTMFindViewByClassPart(cell, "AWEFeedPlayerBottomProgressBar", YES, 0, &v1);
+    if (!bar) {
+        // Полоска может лежать вне ячейки (в контейнере ленты) — ищем в окнах.
+        for (UIWindow *w in topWindows) {
+            if (![w isKindOfClass:[UIWindow class]] || w.hidden || w.alpha < 0.05) continue;
+            NSInteger v2 = 0;
+            bar = HXTMFindViewByClassPart(w, "AWEFeedPlayerBottomProgressBar", YES, 0, &v2);
+            if (bar) break;
+        }
+    }
+    if (!bar) {
+        // Полоска может быть скрыта (alpha 0), пока её не трогают — берём и скрытую в текущей ячейке.
+        NSInteger v0 = 0;
+        bar = HXTMFindViewByClassPart(cell, "AWEFeedPlayerBottomProgressBar", NO, 0, &v0);
+    }
+    if (!bar) return NO;
+
+    double now = [[NSDate date] timeIntervalSince1970];
+    BOOL newItem = (!gHXPBKey || ![gHXPBKey isEqualToString:identity]);
+    if (newItem) {
+        gHXPBKey = [identity copy];
+        gHXPBLastProgress = -1.0;
+        gHXPBWatched = 0.0;
+        gHXPBLastTs = now;
+        gHXPBLastPlaying = NO;
+    }
+
+    NSNumber *progress = nil;
+    NSInteger v3 = 0;
+    UISlider *slider = HXTMFindSlider(bar, 0, &v3);
+    if (slider) {
+        double mn = slider.minimumValue;
+        double mx = slider.maximumValue;
+        double val = slider.value;
+        if (isfinite(mn) && isfinite(mx) && isfinite(val) && mx > mn) {
+            double p = (val - mn) / (mx - mn);
+            if (p < 0.0) p = 0.0;
+            if (p > 1.0) p = 1.0;
+            progress = @(p);
+        }
+    }
+
+    double labelPos = -1.0;
+    double labelDur = -1.0;
+    NSInteger v4 = 0;
+    BOOL haveLabel = HXTMFindTimeLabel(bar, &labelPos, &labelDur, 0, &v4);
+    if (!haveLabel && bar.superview) {
+        NSInteger v5 = 0;
+        haveLabel = HXTMFindTimeLabel(bar.superview, &labelPos, &labelDur, 0, &v5);
+    }
+
+    // Пауза: видимая иконка паузы в ячейке.
+    NSInteger v6 = 0;
+    UIView *pauseIcon = HXTMFindViewByClassPart(cell, "AWEAwemePlayVideoPauseIcon", NO, 0, &v6);
+    BOOL pauseVisible = pauseIcon && HXTMViewChainVisible(pauseIcon, cell);
+
+    NSNumber *playing = nil;
+    if (pauseVisible) {
+        playing = @NO;
+    } else if (progress && gHXPBLastProgress >= 0.0) {
+        double diff = [progress doubleValue] - gHXPBLastProgress;
+        if (fabs(diff) > 0.0005) {
+            playing = @YES;
+        } else if ((now - gHXPBLastTs) < 0.25) {
+            // Слишком частые опросы: прогресс ещё не успел измениться — оставляем прошлое решение.
+            playing = @(gHXPBLastPlaying);
+        } else {
+            playing = @NO;
+        }
+    }
+
+    // Накопление watched_s: реальное время, пока playing.
+    if (!newItem && gHXPBLastPlaying && gHXPBLastTs > 0.0) {
+        double dt = now - gHXPBLastTs;
+        if (dt > 0.0 && dt < 10.0) gHXPBWatched += dt;
+    }
+    if (progress) gHXPBLastProgress = [progress doubleValue];
+    gHXPBLastTs = now;
+    gHXPBLastPlaying = [playing isKindOfClass:[NSNumber class]] && [playing boolValue];
+
+    out[@"progress_bar_found"] = @YES;
+    out[@"progress_slider_found"] = @(slider != nil);
+    if (progress) out[@"progress"] = @(((double)llround([progress doubleValue] * 10000.0)) / 10000.0);
+    if (haveLabel) {
+        out[@"position_s"] = HXTMRound2(labelPos);
+        out[@"duration_s"] = HXTMRound2(labelDur);
+    } else if (progress && [out[@"duration_s"] isKindOfClass:[NSNumber class]]) {
+        out[@"position_s"] = HXTMRound2([progress doubleValue] * [out[@"duration_s"] doubleValue]);
+    }
+    if (playing) out[@"playing"] = playing;
+    out[@"paused_icon"] = @(pauseVisible);
+    out[@"watched_s"] = HXTMRound2(gHXPBWatched);
+    return YES;
+}
+
 id HuntXGuestPlayerSnapshot(NSArray *topWindows) {
+    if (!HuntXGuestFlag(@"player")) return [NSNull null];
     @try {
         CGRect sb = [UIScreen mainScreen].bounds;
         CGPoint center = CGPointMake(CGRectGetMidX(sb), CGRectGetMidY(sb));
@@ -493,13 +1105,67 @@ id HuntXGuestPlayerSnapshot(NSArray *topWindows) {
         AVPlayer *player = nil;
         NSInteger scanVisited = 0;
         HXTMScanFeedCell(cell, &author, &desc, &player, 0, &scanVisited);
-        if (!player) {
+        BOOL useAV = HuntXGuestFlag(@"player_avplayer");
+        if (!player && useAV) {
             NSInteger lv = 0;
             player = HXTMFindAVPlayerInLayer(cell.layer, 0, &lv);
         }
+        if (!useAV) player = nil;
 
-        // hun115: вызовы геттеров у ячейки/VC/модели убраны (риск побочных эффектов на главном потоке).
         NSString *itemId = nil;
+
+        // hun116: старые геттеры модели (awemeModel/itemID) — только по флагу player_model_getters (по умолчанию off).
+        if (HuntXGuestFlag(@"player_model_getters")) {
+            id awemeModel = nil;
+            NSMutableArray *holders = [NSMutableArray arrayWithObject:cell];
+            UIResponder *rsp = cell.nextResponder;
+            for (int i = 0; i < 4 && rsp; i++, rsp = rsp.nextResponder) {
+                if ([rsp isKindOfClass:[UIViewController class]]) {
+                    [holders addObject:rsp];
+                    break;
+                }
+            }
+            const char *directIdSels[] = {"awemeId", "awemeID", "itemID", "itemId"};
+            const char *modelSels[] = {"aweme", "awemeModel", "model", "currentAweme", "itemModel"};
+            for (id h in holders) {
+                if (!itemId) {
+                    for (size_t i = 0; i < sizeof(directIdSels) / sizeof(directIdSels[0]); i++) {
+                        itemId = HXTMStringOrNumber(HXTMSafeCallId(h, directIdSels[i]), 64);
+                        if (itemId.length) break;
+                    }
+                }
+                if (!awemeModel) {
+                    for (size_t i = 0; i < sizeof(modelSels) / sizeof(modelSels[0]); i++) {
+                        awemeModel = HXTMSafeCallId(h, modelSels[i]);
+                        if (awemeModel) break;
+                    }
+                }
+                if (!player && useAV) {
+                    id cand = HXTMSafeCallId(h, "avPlayer") ?: HXTMSafeCallId(h, "player");
+                    if ([cand isKindOfClass:[AVPlayer class]]) player = (AVPlayer *)cand;
+                }
+            }
+            if (awemeModel) {
+                if (!itemId) {
+                    const char *mIdSels[] = {"itemID", "itemId", "awemeID", "awemeId", "aid"};
+                    for (size_t i = 0; i < sizeof(mIdSels) / sizeof(mIdSels[0]); i++) {
+                        itemId = HXTMStringOrNumber(HXTMSafeCallId(awemeModel, mIdSels[i]), 64);
+                        if (itemId.length) break;
+                    }
+                }
+                if (!desc) {
+                    desc = HXTMClip(HXTMSafeCallId(awemeModel, "desc") ?: HXTMSafeCallId(awemeModel, "contentDesc"), 300);
+                }
+                if (!author) {
+                    id aObj = HXTMSafeCallId(awemeModel, "author");
+                    if (aObj) {
+                        author = HXTMStringOrNumber(HXTMSafeCallId(aObj, "uniqueID") ?:
+                                                    HXTMSafeCallId(aObj, "uniqueId") ?:
+                                                    HXTMSafeCallId(aObj, "nickname"), 100);
+                    }
+                }
+            }
+        }
 
         NSNumber *playing = nil;
         NSNumber *positionS = nil;
@@ -534,7 +1200,7 @@ id HuntXGuestPlayerSnapshot(NSArray *topWindows) {
             : nil;
 
         NSString *source = player ? @"cell+avplayer" : @"cell";
-        return @{
+        NSMutableDictionary *out = [@{
             @"item_id": itemId ?: (id)[NSNull null],
             @"author": author ?: (id)[NSNull null],
             @"desc": desc ?: (id)[NSNull null],
@@ -544,7 +1210,47 @@ id HuntXGuestPlayerSnapshot(NSArray *topWindows) {
             @"changed_ts": gHXPlayerChangedTs > 0 ? HXTMRound2(gHXPlayerChangedTs) : (id)[NSNull null],
             @"watched_s": watchedS ?: (id)[NSNull null],
             @"source": source
-        };
+        } mutableCopy];
+
+        // hun116: progress bar (UISlider внутри AWEFeedPlayerBottomProgressBar).
+        if (HuntXGuestFlag(@"player_progressbar")) {
+            NSMutableDictionary *pb = [NSMutableDictionary dictionary];
+            if (durationS) pb[@"duration_s"] = durationS;
+            BOOL found = NO;
+            @try {
+                found = HXTMProgressBarFill(cell, topWindows, identity, pb);
+            } @catch (NSException *e) {
+                found = NO;
+            }
+            if (found) {
+                if (pb[@"progress"]) out[@"progress"] = pb[@"progress"];
+                out[@"progress_bar_found"] = @YES;
+                out[@"progress_slider_found"] = pb[@"progress_slider_found"] ?: @NO;
+                if (pb[@"paused_icon"]) out[@"paused_icon"] = pb[@"paused_icon"];
+                BOOL avHasTiming = (player != nil && (positionS != nil || durationS != nil));
+                if (!avHasTiming) {
+                    if (pb[@"position_s"]) out[@"position_s"] = pb[@"position_s"];
+                    if (pb[@"duration_s"]) out[@"duration_s"] = pb[@"duration_s"];
+                    if (pb[@"playing"]) out[@"playing"] = pb[@"playing"];
+                    out[@"watched_s"] = pb[@"watched_s"] ?: (id)[NSNull null];
+                    out[@"source"] = @"cell+progressbar";
+                }
+            } else {
+                out[@"progress_bar_found"] = @NO;
+            }
+        }
+
+        // hun116: диагностика — только имена классов layer/sublayers у TTPlayerView (без селекторов TikTok).
+        if (HuntXGuestFlag(@"player_ttplayer_layers")) {
+            NSMutableArray *layers = [NSMutableArray array];
+            NSInteger lv2 = 0;
+            @try {
+                HXTMCollectTTPlayerLayers(cell, layers, 0, &lv2);
+            } @catch (NSException *e) {
+            }
+            out[@"ttplayer_layers"] = layers;
+        }
+        return out;
     } @catch (NSException *e) {
     }
     return [NSNull null];
@@ -608,7 +1314,7 @@ static void HXTMStartHeartbeat(NSString *containerUUID, NSString *ipcDirectory) 
                         if (curWait > lagMs) lagMs = curWait;
                     }
                 }
-                if (dir.length > 0) {
+                if (dir.length > 0 && HuntXGuestFlag(@"heartbeat")) {
                     @try {
                         NSFileManager *fm = [NSFileManager defaultManager];
                         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -636,6 +1342,9 @@ static void HXTMStartHeartbeat(NSString *containerUUID, NSString *ipcDirectory) 
 }
 
 NSDictionary *HuntXGuestHeartbeatSnapshot(void) {
+    if (!HuntXGuestFlag(@"heartbeat")) {
+        return @{@"main_ts": [NSNull null], @"lag_ms": [NSNull null], @"pid": @(getpid()), @"disabled": @YES};
+    }
     double mainTs = 0.0;
     double lagMs = 0.0;
     if (gHXHBLock) {
@@ -777,6 +1486,9 @@ static NSArray<NSString *> *HXTMSelectorsForClass(Class cls, NSUInteger limit) {
 }
 
 NSDictionary *HuntXGuestIntrospect(NSString *prefix, NSInteger maxClasses) {
+    if (!HuntXGuestFlag(@"introspect")) {
+        return @{@"ok": @NO, @"error": @"disabled_by_flag", @"guest_active": @YES, @"classes": @[], @"matches": @[]};
+    }
     if (maxClasses < 1) maxClasses = 1;
     if (maxClasses > 1000) maxClasses = 1000;
     const char *pref = ([prefix isKindOfClass:[NSString class]] && prefix.length > 0) ? prefix.UTF8String : "";
@@ -820,8 +1532,10 @@ NSDictionary *HuntXGuestIntrospect(NSString *prefix, NSInteger maxClasses) {
 void HuntXGuestTelemetryStart(NSString *containerUUID, NSString *ipcDirectory) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        HXTMInstallKeyboardObservers();
-        HXTMInstallToastHook();
-        HXTMStartHeartbeat(containerUUID, ipcDirectory);
+        // hun116: хуки ставятся при старте только если флаг включён на момент старта.
+        HuntXGuestFlagsStartup(ipcDirectory);
+        if (HXFLStartupFlag(@"keyboard")) HXTMInstallKeyboardObservers();
+        if (HXFLStartupFlag(@"toasts")) HXTMInstallToastHook();
+        if (HXFLStartupFlag(@"heartbeat")) HXTMStartHeartbeat(containerUUID, ipcDirectory);
     });
 }
