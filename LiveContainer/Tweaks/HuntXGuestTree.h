@@ -22,3 +22,6 @@ NSDictionary *HuntXGuestTreeDumpCurrentProcess(NSInteger maxElements, BOOL visib
 /// Те же запросы с явным фильтром onscreen (в старых функциях onscreen = visibleOnly).
 NSDictionary *HuntXGuestTreeRequestFromHostOnScreen(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly, NSString *preferredContainerUUID, NSTimeInterval timeout);
 NSDictionary *HuntXGuestTreeDumpCurrentProcessOnScreen(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly, NSTimeInterval timeout);
+
+/// GET /guest/events?since=<unix ts>&max=50. Все строки могут быть пустыми (значения по умолчанию).
+NSDictionary *HuntXGuestEventsRequestFromHost(NSString *rawSince, NSString *rawMax, NSString *preferredContainerUUID, NSTimeInterval timeout);

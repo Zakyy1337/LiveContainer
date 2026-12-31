@@ -400,6 +400,20 @@ final class HuntXControlServer {
             let ok = (payload["ok"] as? NSNumber)?.boolValue ?? false
             sendJSON(connection: connection, status: ok ? 200 : 503, reason: ok ? "OK" : "Service Unavailable", body: payload)
 
+        case ("GET", "/guest/events"):
+            let rawSince: String = queryItems["since"] ?? ""
+            let rawMax: String = queryItems["max"] ?? ""
+            let activeUUID: String? = await MainActor.run { HuntXOverlayManager.shared.currentActiveDataUUID }
+            let preferred: String = activeUUID ?? ""
+            let payload: [String: Any] = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = HuntXGuestEventsRequestFromHost(rawSince, rawMax, preferred, 2.5)
+                    continuation.resume(returning: (result as? [String: Any]) ?? ["ok": false, "error": "bad_response"])
+                }
+            }
+            let ok: Bool = (payload["ok"] as? NSNumber)?.boolValue ?? false
+            sendJSON(connection: connection, status: ok ? 200 : 503, reason: ok ? "OK" : "Service Unavailable", body: payload)
+
         case ("POST", "/keyboard/dismiss"):
             await MainActor.run {
                 HuntXOverlayManager.shared.dismissKeyboard()

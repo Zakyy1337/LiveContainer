@@ -8,6 +8,7 @@
 //
 
 #import "HuntXGuestTree.h"
+#import "HuntXGuestModals.h"
 #import "LCSharedUtils.h"
 #import "utils.h"
 #import <UIKit/UIKit.h>
@@ -503,6 +504,13 @@ static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly, BOO
     resp[@"guest_active"] = @YES;
     resp[@"count"] = @(elements.count);
     resp[@"truncated"] = @(st.truncated);
+    @try {
+        resp[@"modals"] = HuntXGuestModalsSnapshot();
+        resp[@"events_tail"] = HuntXGuestEventsSnapshot(0, 10);
+    } @catch (NSException *e) {
+        resp[@"modals"] = @[];
+        resp[@"events_tail"] = @[];
+    }
     resp[@"onscreen"] = @(onscreenOnly);
     resp[@"filtered_onscreen"] = @(st.filtered);
     resp[@"elements"] = elements;
@@ -559,6 +567,47 @@ static void HXGTCleanupOld(NSString *dir) {
     }
 }
 
+static NSDictionary *HXGTEventsOnMain(double since, NSInteger maxEvents) {
+    NSMutableDictionary *result = [HuntXGuestEventsResponse(since, maxEvents) mutableCopy];
+    result[@"bundle"] = [NSBundle mainBundle].bundleIdentifier ?: @"";
+    result[@"pid"] = @(getpid());
+    if (gHXGTContainerUUID.length) result[@"container"] = gHXGTContainerUUID;
+    return result;
+}
+
+static NSDictionary *HXGTGuestEvents(double since, NSInteger maxEvents) {
+    if ([NSThread isMainThread]) {
+        @try {
+            return HXGTEventsOnMain(since, maxEvents);
+        } @catch (NSException *e) {
+            return @{@"ok": @NO, @"error": @"exception"};
+        }
+    }
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSMutableDictionary *box = [NSMutableDictionary dictionary];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSDictionary *r = nil;
+            @try {
+                r = HXGTEventsOnMain(since, maxEvents);
+            } @catch (NSException *e) {
+                r = @{@"ok": @NO, @"error": @"exception"};
+            }
+            @synchronized (box) {
+                box[@"r"] = r ?: @{@"ok": @NO, @"error": @"empty"};
+            }
+            dispatch_semaphore_signal(sem);
+        }
+    });
+    long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
+    if (timedOut != 0) {
+        return @{@"ok": @NO, @"error": @"main_thread_timeout", @"guest_active": @YES, @"events": @[], @"modals": @[]};
+    }
+    @synchronized (box) {
+        return box[@"r"];
+    }
+}
+
 static void HXGTGuestPoll(NSString *dir) {
     static NSString *lastId = nil;
     static NSUInteger ticks = 0;
@@ -581,7 +630,22 @@ static void HXGTGuestPoll(NSString *dir) {
         BOOL onscreenOnly = visibleOnly;
         id onscreenValue = req[@"onscreen"];
         if ([onscreenValue isKindOfClass:[NSNumber class]]) onscreenOnly = [onscreenValue boolValue];
-        NSMutableDictionary *resp = [HuntXGuestTreeDumpCurrentProcessOnScreen(maxElements, visibleOnly, onscreenOnly, 1.5) mutableCopy];
+        NSMutableDictionary *resp = nil;
+        id kind = req[@"kind"];
+        if ([kind isKindOfClass:[NSString class]] && [(NSString *)kind isEqualToString:@"events"]) {
+            id sinceValue = req[@"since"];
+            double since = [sinceValue isKindOfClass:[NSNumber class]] ? [(NSNumber *)sinceValue doubleValue] : 0;
+            id evMaxValue = req[@"max"];
+            NSInteger evMax = [evMaxValue isKindOfClass:[NSNumber class]] ? [(NSNumber *)evMaxValue integerValue] : 50;
+            if (evMax < 1) evMax = 1;
+            if (evMax > 50) evMax = 50;
+            resp = [HXGTGuestEvents(since, evMax) mutableCopy];
+            // Для выбора ответа при нескольких процессах: главное окно приложения важнее расширения.
+            NSArray *ev = resp[@"events"];
+            resp[@"count"] = @([ev isKindOfClass:[NSArray class]] ? ev.count : 0);
+        } else {
+            resp = [HuntXGuestTreeDumpCurrentProcessOnScreen(maxElements, visibleOnly, onscreenOnly, 1.5) mutableCopy];
+        }
         resp[@"id"] = rid;
         resp[@"source"] = @"liveprocess";
         NSString *safeId = [[rid componentsSeparatedByCharactersInSet:[[NSCharacterSet alphanumericCharacterSet] invertedSet]] componentsJoinedByString:@""];
@@ -596,6 +660,10 @@ void HuntXGuestTreeStart(NSString *containerUUID) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         gHXGTContainerUUID = [containerUUID copy];
+        @try {
+            HuntXGuestModalsInstall();
+        } @catch (NSException *e) {
+        }
         dispatch_queue_t q = dispatch_queue_create("com.huntx.guesttree.guest", DISPATCH_QUEUE_SERIAL);
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
         dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
@@ -615,7 +683,7 @@ void HuntXGuestTreeStart(NSString *containerUUID) {
 
 #pragma mark - Host side (LC bridge)
 
-NSDictionary *HuntXGuestTreeRequestFromHostOnScreen(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly, NSString *preferredContainerUUID, NSTimeInterval timeout) {
+static NSDictionary *HXGTHostRequest(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly, NSString *preferredContainerUUID, NSTimeInterval timeout, NSDictionary *eventsParams) {
     NSString *dir = HXGTDirectory();
     NSMutableDictionary *fail = [NSMutableDictionary dictionary];
     fail[@"ok"] = @NO;
@@ -631,8 +699,16 @@ NSDictionary *HuntXGuestTreeRequestFromHostOnScreen(NSInteger maxElements, BOOL 
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 
     NSString *rid = [[[NSUUID UUID] UUIDString] stringByReplacingOccurrencesOfString:@"-" withString:@""];
-    NSDictionary *req = @{@"id": rid, @"max": @(maxElements), @"visible": @(visibleOnly), @"onscreen": @(onscreenOnly),
-                          @"ts": @([[NSDate date] timeIntervalSince1970])};
+    NSMutableDictionary *req = [@{@"id": rid, @"max": @(maxElements), @"visible": @(visibleOnly), @"onscreen": @(onscreenOnly),
+                          @"ts": @([[NSDate date] timeIntervalSince1970])} mutableCopy];
+    if (eventsParams) {
+        [req addEntriesFromDictionary:eventsParams];
+        [fail removeObjectForKey:@"elements"];
+        [fail removeObjectForKey:@"count"];
+        [fail removeObjectForKey:@"truncated"];
+        fail[@"events"] = @[];
+        fail[@"modals"] = @[];
+    }
     if (!HXGTWriteJSONAtomic(req, [dir stringByAppendingPathComponent:@"request.json"])) {
         fail[@"error"] = @"request_write_failed";
         return fail;
@@ -681,6 +757,7 @@ NSDictionary *HuntXGuestTreeRequestFromHostOnScreen(NSInteger maxElements, BOOL 
     }
     NSMutableDictionary *out = [chosen mutableCopy];
     [out removeObjectForKey:@"id"];
+    if (eventsParams) [out removeObjectForKey:@"count"];
     out[@"responders"] = @(answers.count);
     for (NSDictionary *r in answers) {
         [fm removeItemAtPath:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"resp-%@-%@.json", rid, r[@"pid"] ?: @""]] error:nil];
@@ -690,4 +767,32 @@ NSDictionary *HuntXGuestTreeRequestFromHostOnScreen(NSInteger maxElements, BOOL 
 
 NSDictionary *HuntXGuestTreeRequestFromHost(NSInteger maxElements, BOOL visibleOnly, NSString *preferredContainerUUID, NSTimeInterval timeout) {
     return HuntXGuestTreeRequestFromHostOnScreen(maxElements, visibleOnly, visibleOnly, preferredContainerUUID, timeout);
+}
+
+NSDictionary *HuntXGuestTreeRequestFromHostOnScreen(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly, NSString *preferredContainerUUID, NSTimeInterval timeout) {
+    return HXGTHostRequest(maxElements, visibleOnly, onscreenOnly, preferredContainerUUID, timeout, nil);
+}
+
+NSDictionary *HuntXGuestEventsRequestFromHost(NSString *rawSince, NSString *rawMax, NSString *preferredContainerUUID, NSTimeInterval timeout) {
+    double since = 0;
+    @try {
+        if ([rawSince isKindOfClass:[NSString class]] && rawSince.length > 0) {
+            since = rawSince.doubleValue;
+            if (!isfinite(since) || since < 0) since = 0;
+        }
+    } @catch (NSException *e) {
+        since = 0;
+    }
+    NSInteger maxEvents = 50;
+    @try {
+        if ([rawMax isKindOfClass:[NSString class]] && rawMax.length > 0) {
+            maxEvents = rawMax.integerValue;
+        }
+    } @catch (NSException *e) {
+        maxEvents = 50;
+    }
+    if (maxEvents < 1) maxEvents = 1;
+    if (maxEvents > 50) maxEvents = 50;
+    NSDictionary *params = @{@"kind": @"events", @"since": @(since), @"max": @(maxEvents)};
+    return HXGTHostRequest(maxEvents, YES, YES, preferredContainerUUID, timeout, params);
 }
