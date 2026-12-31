@@ -18,6 +18,7 @@
 #import <unistd.h>
 #import <string.h>
 #import <math.h>
+#import <stdatomic.h>
 
 typedef id (*HXTMMsgSendId)(id, SEL);
 typedef BOOL (*HXTMMsgSendBool)(id, SEL);
@@ -121,7 +122,12 @@ static NSDictionary<NSString *, NSNumber *> *HXFLDefaults(void) {
             @"keyboard": @YES,
             @"heartbeat": @YES,
             @"modals": @YES,
-            @"introspect": @NO
+            @"introspect": @NO,
+            // hun117
+            @"tree_hit_test": @YES,
+            @"tree_text_inputs": @YES,
+            @"tree_when_keyboard": @YES,
+            @"tree_budget_ms": @120
         };
     });
     return defs;
@@ -138,6 +144,32 @@ static double gHXFLTs = 0.0;          // mtime файла (0 — файла не
 static double gHXFLLastCheck = 0.0;
 static NSString *gHXFLDir = nil;
 static BOOL gHXFLStartupDone = NO;
+
+// hun117: зеркало флага toasts без лока — читается в свизле didMoveToWindow на каждый view.
+static _Atomic int gHXToastsOnFast = 1;
+
+static BOOL HXFLIsIntKey(NSString *key) {
+    return [key isEqualToString:@"tree_budget_ms"];
+}
+
+/// Числовой флаг: 0 = без лимита, иначе 10..5000 мс.
+static NSNumber *HXFLCoerceInt(id v) {
+    double d = 0.0;
+    if ([v isKindOfClass:[NSNumber class]]) d = [(NSNumber *)v doubleValue];
+    else if ([v isKindOfClass:[NSString class]]) d = [(NSString *)v doubleValue];
+    else return nil;
+    if (!isfinite(d)) return nil;
+    long n = lround(d);
+    if (n < 0) return nil;
+    if (n > 0 && n < 10) n = 10;
+    if (n > 5000) n = 5000;
+    return @(n);
+}
+
+static void HXFLUpdateFastMirrors(NSDictionary *flags) {
+    NSNumber *tv = flags[@"toasts"];
+    atomic_store_explicit(&gHXToastsOnFast, (tv ? [tv boolValue] : YES) ? 1 : 0, memory_order_relaxed);
+}
 
 static void HXFLEnsureLock(void) {
     static dispatch_once_t onceToken;
@@ -178,6 +210,11 @@ static NSDictionary<NSString *, NSNumber *> *HXFLReadFile(NSString *dir, BOOL *e
         // Допускаем и обёртку {"flags": {...}}.
         if ([d[@"flags"] isKindOfClass:[NSDictionary class]]) d = d[@"flags"];
         for (NSString *key in HXFLDefaults()) {
+            if (HXFLIsIntKey(key)) {
+                NSNumber *iv = HXFLCoerceInt(d[key]);
+                if (iv) flags[key] = iv;
+                continue;
+            }
             NSNumber *b = HXFLCoerceBool(d[key]);
             if (b) flags[key] = b;
         }
@@ -201,6 +238,7 @@ void HuntXGuestFlagsReload(NSString *ipcDirectory, BOOL force) {
     BOOL exists = NO;
     double ts = 0.0;
     NSDictionary *flags = HXFLReadFile(dir, &exists, &ts, NULL);
+    HXFLUpdateFastMirrors(flags);
     @synchronized (gHXFLLock) {
         gHXFLFlags = [flags copy];
         gHXFLTs = ts;
@@ -237,6 +275,17 @@ static BOOL HXFLStartupFlag(NSString *name) {
     }
     if (!v) v = HXFLDefaults()[name];
     return v ? [v boolValue] : NO;
+}
+
+NSInteger HuntXGuestFlagInt(NSString *name) {
+    if (![name isKindOfClass:[NSString class]]) return 0;
+    HXFLEnsureLock();
+    NSNumber *v = nil;
+    @synchronized (gHXFLLock) {
+        v = gHXFLFlags[name];
+    }
+    if (!v) v = HXFLDefaults()[name];
+    return v ? [v integerValue] : 0;
 }
 
 NSDictionary *HuntXGuestFlagsSnapshot(void) {
@@ -311,7 +360,7 @@ NSDictionary *HuntXGuestFlagsHostMerge(NSString *ipcDirectory, NSDictionary *par
             if (![key isKindOfClass:[NSString class]]) continue;
             if ([key isEqualToString:@"flags"] || [key isEqualToString:@"reset"]) continue;
             if (!HXFLDefaults()[key]) { [ignored addObject:key]; continue; }
-            NSNumber *b = HXFLCoerceBool(src[key]);
+            NSNumber *b = HXFLIsIntKey(key) ? HXFLCoerceInt(src[key]) : HXFLCoerceBool(src[key]);
             if (!b) { [ignored addObject:key]; continue; }
             flags[key] = b;
             [applied addObject:key];
@@ -550,6 +599,66 @@ id HuntXGuestAccountSnapshot(void) {
     return cached ?: [NSNull null];
 }
 
+#pragma mark - 1b. Main-thread breadcrumbs (hun117)
+
+// Указатель на строковый литерал текущего нашего участка на main + время входа.
+// Пишет только main thread, читает heartbeat-поток. Без локов.
+#define HXBC_DEPTH 16
+static const char *gHXBCStack[HXBC_DEPTH];
+static double gHXBCStackTs[HXBC_DEPTH];
+static int gHXBCDepth = 0; // только main
+static _Atomic(uintptr_t) gHXBCName = 0;
+static _Atomic(int64_t) gHXBCEnterUs = 0;
+
+static double HXBCNow(void) {
+    return [[NSDate date] timeIntervalSince1970];
+}
+
+static void HXBCPublish(const char *name, double ts) {
+    int64_t us = (int64_t)(ts * 1000000.0);
+    atomic_store_explicit(&gHXBCEnterUs, us, memory_order_relaxed);
+    atomic_store_explicit(&gHXBCName, (uintptr_t)name, memory_order_release);
+}
+
+void HuntXGuestBreadcrumbPush(const char *name) {
+    if (!name || ![NSThread isMainThread]) return;
+    double now = HXBCNow();
+    if (gHXBCDepth < HXBC_DEPTH) {
+        gHXBCStack[gHXBCDepth] = name;
+        gHXBCStackTs[gHXBCDepth] = now;
+        gHXBCDepth++;
+    }
+    HXBCPublish(name, now);
+}
+
+void HuntXGuestBreadcrumbPop(void) {
+    if (![NSThread isMainThread]) return;
+    if (gHXBCDepth > 0) gHXBCDepth--;
+    if (gHXBCDepth > 0) {
+        HXBCPublish(gHXBCStack[gHXBCDepth - 1], gHXBCStackTs[gHXBCDepth - 1]);
+    } else {
+        HXBCPublish("idle", HXBCNow());
+    }
+}
+
+void HuntXGuestBreadcrumbReset(void) {
+    if (![NSThread isMainThread]) return;
+    gHXBCDepth = 0;
+    HXBCPublish("idle", HXBCNow());
+}
+
+/// Для heartbeat-потока: имя и возраст крошки.
+static NSDictionary *HXBCSnapshot(double now) {
+    uintptr_t p = atomic_load_explicit(&gHXBCName, memory_order_acquire);
+    int64_t us = atomic_load_explicit(&gHXBCEnterUs, memory_order_relaxed);
+    const char *name = (const char *)p;
+    if (!name) return @{@"main_breadcrumb": @"none", @"breadcrumb_age_s": [NSNull null]};
+    double age = us > 0 ? (now - (double)us / 1000000.0) : 0.0;
+    if (age < 0.0) age = 0.0;
+    NSString *s = [NSString stringWithUTF8String:name] ?: @"?";
+    return @{@"main_breadcrumb": s, @"breadcrumb_age_s": HXTMRound2(age), @"breadcrumb_ts": HXTMRound2((double)us / 1000000.0)};
+}
+
 #pragma mark - 2. Keyboard
 
 static BOOL gHXKBVisible = NO;
@@ -559,6 +668,7 @@ static double gHXKBTs = 0.0;
 static void HXTMInstallKeyboardObservers(void) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     void (^onChange)(NSNotification *) = ^(NSNotification *note) {
+        HuntXGuestBreadcrumbPush("kb_observer");
         @try {
             NSValue *val = note.userInfo[UIKeyboardFrameEndUserInfoKey];
             if (![val isKindOfClass:[NSValue class]]) return;
@@ -571,17 +681,26 @@ static void HXTMInstallKeyboardObservers(void) {
             gHXKBFrame = vis ? f : CGRectZero;
             gHXKBTs = [[NSDate date] timeIntervalSince1970];
         } @catch (NSException *e) {
+        } @finally {
+            // return внутри @try выше — pop только здесь.
+            HuntXGuestBreadcrumbPop();
         }
     };
     void (^onHide)(NSNotification *) = ^(NSNotification *note) {
+        HuntXGuestBreadcrumbPush("kb_observer");
         gHXKBVisible = NO;
         gHXKBFrame = CGRectZero;
         gHXKBTs = [[NSDate date] timeIntervalSince1970];
+        HuntXGuestBreadcrumbPop();
     };
     [nc addObserverForName:UIKeyboardWillChangeFrameNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onChange];
     [nc addObserverForName:UIKeyboardDidChangeFrameNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onChange];
     [nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onHide];
     [nc addObserverForName:UIKeyboardDidHideNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:onHide];
+}
+
+BOOL HuntXGuestKeyboardIsVisible(void) {
+    return gHXKBVisible;
 }
 
 NSDictionary *HuntXGuestKeyboardSnapshot(void) {
@@ -694,9 +813,19 @@ static void HXTMRecordToast(UIView *view) {
 
 - (void)hxgt_didMoveToWindow {
     [self hxgt_didMoveToWindow];
-    if (!HuntXGuestFlag(@"toasts")) return;
-    if (!self.window || ![NSThread isMainThread]) return;
-    if (!HXTMIsToastClass(object_getClass(self))) return;
+    // hun117: первым делом дешёвый фильтр по имени класса — без NSString, локов и обходов.
+    Class cls = object_getClass(self);
+    if (!cls) return;
+    const char *name = class_getName(cls);
+    if (!name) return;
+    if (strncmp(name, "UI", 2) == 0 || strncmp(name, "_UI", 3) == 0) return;
+    if (!strcasestr(name, "Toast") && !strcasestr(name, "HUD") && !strcasestr(name, "Tip") &&
+        !strcasestr(name, "Snackbar") && !strcasestr(name, "Notice")) return;
+    if (atomic_load_explicit(&gHXToastsOnFast, memory_order_relaxed) == 0) return;
+    if (![NSThread isMainThread]) return;
+    if (!self.window) return;
+    if (!HXTMIsToastClass(cls)) return;
+    HuntXGuestBreadcrumbPush("toast_hook");
     @try {
         NSMutableArray<NSString *> *probe = [NSMutableArray array];
         NSInteger visited = 0;
@@ -706,15 +835,20 @@ static void HXTMRecordToast(UIView *view) {
         } else {
             __weak UIView *weakSelf = self;
             dispatch_async(dispatch_get_main_queue(), ^{
+                UIView *v = weakSelf;
+                if (!v || !v.window) return;
+                if (atomic_load_explicit(&gHXToastsOnFast, memory_order_relaxed) == 0) return;
+                HuntXGuestBreadcrumbPush("toast_hook");
                 @try {
-                    UIView *v = weakSelf;
-                    if (v && v.window) HXTMRecordToast(v);
+                    HXTMRecordToast(v);
                 } @catch (NSException *e) {
                 }
+                HuntXGuestBreadcrumbPop();
             });
         }
     } @catch (NSException *e) {
     }
+    HuntXGuestBreadcrumbPop();
 }
 
 @end
@@ -1325,7 +1459,13 @@ static void HXTMStartHeartbeat(NSString *containerUUID, NSString *ipcDirectory) 
                             @"container": gHXHBContainerUUID ?: @"",
                             @"ts": HXTMRound2(tickNow)
                         };
-                        NSData *data = [NSJSONSerialization dataWithJSONObject:hb options:0 error:nil];
+                        // hun117: крошки главного потока.
+                        NSMutableDictionary *hbAll = [hb mutableCopy];
+                        @try {
+                            [hbAll addEntriesFromDictionary:HXBCSnapshot(tickNow)];
+                        } @catch (NSException *e) {
+                        }
+                        NSData *data = [NSJSONSerialization dataWithJSONObject:hbAll options:0 error:nil];
                         if (data) {
                             NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"heartbeat-%d.json", getpid()]];
                             [data writeToFile:path options:NSDataWritingAtomic error:nil];
@@ -1360,11 +1500,16 @@ NSDictionary *HuntXGuestHeartbeatSnapshot(void) {
     } else {
         mainTs = [[NSDate date] timeIntervalSince1970];
     }
-    return @{
+    NSMutableDictionary *out = [@{
         @"main_ts": HXTMRound2(mainTs),
         @"lag_ms": HXTMRound2(lagMs),
         @"pid": @(getpid())
-    };
+    } mutableCopy];
+    @try {
+        [out addEntriesFromDictionary:HXBCSnapshot([[NSDate date] timeIntervalSince1970])];
+    } @catch (NSException *e) {
+    }
+    return out;
 }
 
 NSDictionary *HuntXGuestHealthReadDirectory(NSString *ipcDirectory, NSString *preferredContainerUUID) {
@@ -1436,7 +1581,7 @@ NSDictionary *HuntXGuestHealthReadDirectory(NSString *ipcDirectory, NSString *pr
         BOOL alive = (ageS < 3.0 && lagMs < 2000.0);
         NSString *container = ([chosen[@"container"] isKindOfClass:[NSString class]] && [(NSString *)chosen[@"container"] length] > 0)
             ? chosen[@"container"] : nil;
-        return @{
+        NSMutableDictionary *hout = [@{
             @"ok": @YES,
             @"alive": @(alive),
             @"main_lag_ms": HXTMRound2(lagMs),
@@ -1444,7 +1589,18 @@ NSDictionary *HuntXGuestHealthReadDirectory(NSString *ipcDirectory, NSString *pr
             @"age_s": HXTMRound2(ageS),
             @"pid": chosen[@"pid"] ?: (id)[NSNull null],
             @"container": container ?: (id)[NSNull null]
-        };
+        } mutableCopy];
+        // hun117: где был главный поток в момент последней записи heartbeat.
+        id bc = chosen[@"main_breadcrumb"];
+        hout[@"main_breadcrumb"] = [bc isKindOfClass:[NSString class]] ? bc : (id)[NSNull null];
+        id bts = chosen[@"breadcrumb_ts"];
+        if ([bts isKindOfClass:[NSNumber class]] && [bts doubleValue] > 0) {
+            double bage = now - [bts doubleValue];
+            hout[@"breadcrumb_age_s"] = HXTMRound2(bage < 0 ? 0 : bage);
+        } else {
+            hout[@"breadcrumb_age_s"] = chosen[@"breadcrumb_age_s"] ?: (id)[NSNull null];
+        }
+        return hout;
     } @catch (NSException *e) {
         return @{
             @"ok": @NO,

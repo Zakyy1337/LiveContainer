@@ -35,3 +35,14 @@ NSDictionary *HuntXGuestFlagsHostMerge(NSString *ipcDirectory, NSDictionary *par
 
 /// Хостовая сторона GET /guest/health: читает heartbeat-*.json из App Group без запроса к гостю.
 NSDictionary *HuntXGuestHealthReadDirectory(NSString *ipcDirectory, NSString *preferredContainerUUID);
+
+/// hun117: «хлебные крошки» главного потока — какой наш участок сейчас выполняется на main.
+/// Только main thread, без локов и аллокаций. Вложенные участки складываются в стек.
+void HuntXGuestBreadcrumbPush(const char *name);
+void HuntXGuestBreadcrumbPop(void);
+/// Сбросить стек крошек до idle (после исключения в нашем коде на main).
+void HuntXGuestBreadcrumbReset(void);
+/// Числовой флаг (tree_budget_ms).
+NSInteger HuntXGuestFlagInt(NSString *name);
+/// Видимость клавиатуры по данным наблюдателя (без учёта флага keyboard).
+BOOL HuntXGuestKeyboardIsVisible(void);

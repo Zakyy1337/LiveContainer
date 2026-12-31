@@ -17,6 +17,7 @@
 #import <objc/runtime.h>
 #import <unistd.h>
 #import <math.h>
+#import <string.h>
 
 static NSString *const kHXGTDirName = @"HuntXGuestTree";
 static const NSTimeInterval kHXGTPollInterval = 0.12;
@@ -292,9 +293,17 @@ static void HXGTAddControllers(NSMutableDictionary *resp, NSArray<UIWindow *> *t
     if (topClass) resp[@"top_vc"] = topClass;
 }
 
+static BOOL HXGTIsTextInput(UIView *view) {
+    return [view isKindOfClass:[UITextField class]] || [view isKindOfClass:[UITextView class]];
+}
+
 static BOOL HXGTIsSecure(UIView *view) {
     if ([view isKindOfClass:[UITextField class]]) {
         return ((UITextField *)view).secureTextEntry;
+    }
+    // hun117: UITextView — только собственное свойство, без UITextInputTraits у чужих классов.
+    if ([view isKindOfClass:[UITextView class]]) {
+        return ((UITextView *)view).secureTextEntry;
     }
     if ([view conformsToProtocol:@protocol(UITextInputTraits)] &&
         [view respondsToSelector:@selector(isSecureTextEntry)]) {
@@ -310,19 +319,30 @@ static BOOL HXGTInteractive(UIView *view) {
     return NO;
 }
 
+// hun117: у UITextField/UITextView читаем ТОЛЬКО .text/.placeholder/.isSecureTextEntry/.isFirstResponder.
+// Никаких accessibilityValue/accessibilityLabel и методов протокола UITextInput.
 static void HXGTFillText(UIView *view, NSMutableDictionary *el, BOOL secure) {
     NSString *text = nil;
+    BOOL isInput = HXGTIsTextInput(view);
+    BOOL readInputs = HuntXGuestFlag(@"tree_text_inputs");
     if ([view isKindOfClass:[UILabel class]]) {
         text = ((UILabel *)view).text;
     } else if ([view isKindOfClass:[UIButton class]]) {
         UIButton *b = (UIButton *)view;
         text = b.titleLabel.text ?: [b titleForState:UIControlStateNormal];
     } else if ([view isKindOfClass:[UITextField class]]) {
-        UITextField *tf = (UITextField *)view;
-        if (tf.placeholder.length) el[@"placeholder"] = HXGTClip(tf.placeholder);
-        text = secure ? nil : tf.text;
+        if (readInputs) {
+            UITextField *tf = (UITextField *)view;
+            if (tf.placeholder.length) el[@"placeholder"] = HXGTClip(tf.placeholder);
+            text = secure ? nil : tf.text;
+            el[@"first_responder"] = @(tf.isFirstResponder);
+        }
     } else if ([view isKindOfClass:[UITextView class]]) {
-        text = secure ? nil : ((UITextView *)view).text;
+        if (readInputs) {
+            UITextView *tv = (UITextView *)view;
+            text = secure ? nil : tv.text;
+            el[@"first_responder"] = @(tv.isFirstResponder);
+        }
     } else if ([view isKindOfClass:[UISearchBar class]]) {
         UISearchBar *sb = (UISearchBar *)view;
         if (sb.placeholder.length) el[@"placeholder"] = HXGTClip(sb.placeholder);
@@ -333,7 +353,7 @@ static void HXGTFillText(UIView *view, NSMutableDictionary *el, BOOL secure) {
     } else {
         el[@"text"] = (text.length ? HXGTClip(text) : @"") ?: @"";
     }
-    if (!secure) {
+    if (!secure && !isInput) {
         NSString *value = nil;
         @try { value = view.accessibilityValue; } @catch (NSException *e) { value = nil; }
         if ([value isKindOfClass:[NSString class]] && value.length && ![value isEqualToString:text]) {
@@ -353,11 +373,32 @@ typedef struct {
     // Объекты удерживаются локальными переменными HXGTDumpOnMain на всё время обхода.
     __unsafe_unretained NSArray<UIWindow *> *topWindows;
     __unsafe_unretained NSMutableDictionary *hitCache;
+    // hun117
+    BOOL hitTest;        // tree_hit_test
+    BOOL budgetHit;
+    double budgetMs;     // tree_budget_ms, 0 = без лимита
+    CFAbsoluteTime t0;
 } HXGTWalk;
+
+static BOOL HXGTBudgetExceeded(HXGTWalk *st) {
+    if (st->budgetHit) return YES;
+    if (st->budgetMs <= 0) return NO;
+    // Проверяем время не на каждом view, а раз в 8 посещений.
+    if ((st->visited & 7) != 0) return NO;
+    double elapsedMs = (CFAbsoluteTimeGetCurrent() - st->t0) * 1000.0;
+    if (elapsedMs > st->budgetMs) {
+        st->budgetHit = YES;
+        st->truncated = YES;
+        return YES;
+    }
+    return NO;
+}
 
 static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, CGFloat parentAlpha, HXGTWalk *st, NSMutableArray *out) {
     if (!view || depth > kHXGTMaxDepth) return;
+    if (st->budgetHit) return;
     if (st->visited++ > 20000) { st->truncated = YES; return; }
+    if (HXGTBudgetExceeded(st)) return;
 
     BOOL hidden = view.hidden;
     CGFloat alpha = view.alpha;
@@ -372,7 +413,12 @@ static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, CGFl
 
     BOOL hittable = NO;
     BOOL occluded = NO;
-    if (emit) {
+    if (emit && !st->hitTest) {
+        // hun117: tree_hit_test=false — без hitTest; считаем видимый элемент доступным.
+        hittable = selfVisible && hasFrame && !zero && !offscreen;
+        occluded = NO;
+    } else if (emit) {
+        HuntXGuestBreadcrumbPush("tree_dump:hit_test");
         @try {
             if (hasFrame && !zero && !offscreen) {
                 CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
@@ -397,6 +443,7 @@ static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, CGFl
             hittable = NO;
             occluded = YES;
         }
+        HuntXGuestBreadcrumbPop();
 
         if (st->onscreenOnly && !hittable) {
             BOOL keepText = NO;
@@ -406,7 +453,7 @@ static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, CGFl
                                   [view isKindOfClass:[UITextView class]] ||
                                   [view isKindOfClass:[UITextField class]];
                     if (!isText) {
-                        NSString *l = view.accessibilityLabel;
+                        NSString *l = HXGTIsTextInput(view) ? nil : view.accessibilityLabel;
                         isText = [l isKindOfClass:[NSString class]] && l.length > 0;
                     }
                     keepText = isText;
@@ -427,11 +474,14 @@ static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, CGFl
             return;
         }
         @try {
+            BOOL isInput = HXGTIsTextInput(view);
             BOOL secure = HXGTIsSecure(view);
             NSMutableDictionary *el = [NSMutableDictionary dictionary];
             el[@"cls"] = NSStringFromClass([view class]) ?: @"";
             NSString *label = nil;
-            @try { label = view.accessibilityLabel; } @catch (NSException *e) { label = nil; }
+            if (!isInput) {
+                @try { label = view.accessibilityLabel; } @catch (NSException *e) { label = nil; }
+            }
             el[@"label"] = HXGTClip(label) ?: @"";
             HXGTFillText(view, el, secure);
             CGRect f = hasFrame ? frame : CGRectZero;
@@ -448,7 +498,9 @@ static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, CGFl
             el[@"occluded"] = @(occluded);
             el[@"depth"] = @(depth);
             NSString *ident = nil;
-            @try { ident = view.accessibilityIdentifier; } @catch (NSException *e) { ident = nil; }
+            if (!isInput) {
+                @try { ident = view.accessibilityIdentifier; } @catch (NSException *e) { ident = nil; }
+            }
             if ([ident isKindOfClass:[NSString class]] && ident.length) el[@"id"] = HXGTClip(ident);
             if ([view isKindOfClass:[UIWindow class]]) el[@"window_level"] = HXGTRound(((UIWindow *)view).windowLevel);
             [out addObject:el];
@@ -463,12 +515,33 @@ static void HXGTVisit(UIView *view, NSInteger depth, BOOL ancestorsVisible, CGFl
     NSArray<UIView *> *subs = nil;
     @try { subs = [view.subviews copy]; } @catch (NSException *e) { subs = nil; }
     for (UIView *sub in subs) {
+        if (st->budgetHit) return;
         HXGTVisit(sub, depth + 1, selfVisible, effectiveAlpha, st, out);
         if (st->truncated && (NSInteger)out.count >= st->max) return;
     }
 }
 
+// hun117: клавиатура видна? Наблюдатель клавиатуры + поиск окна клавиатуры по имени класса (дёшево).
+static BOOL HXGTKeyboardVisibleNow(NSArray<UIWindow *> *windows) {
+    if (HuntXGuestKeyboardIsVisible()) return YES;
+    for (UIWindow *w in windows) {
+        @try {
+            const char *n = class_getName(object_getClass(w));
+            if (!n || !strstr(n, "KeyboardWindow")) continue;
+            if (w.hidden || w.alpha <= 0.01) continue;
+            CGRect sb = (w.screen ?: [UIScreen mainScreen]).bounds;
+            CGRect f = HXGTScreenFrame(w);
+            if (CGRectIsNull(f) || CGRectIsInfinite(f)) continue;
+            // Окно клавиатуры есть всегда, но без клавиатуры оно сдвинуто за нижний край.
+            if (f.size.height > 40.0 && f.origin.y < sb.size.height - 40.0 && CGRectIntersectsRect(f, sb)) return YES;
+        } @catch (NSException *e) {
+        }
+    }
+    return NO;
+}
+
 static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly, BOOL onscreenOnly) {
+    HuntXGuestBreadcrumbPush("tree_dump:start");
     NSMutableDictionary *resp = [NSMutableDictionary dictionary];
     NSMutableArray *elements = [NSMutableArray array];
     UIScreen *screen = [UIScreen mainScreen];
@@ -491,20 +564,33 @@ static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly, BOO
     st.screen = sb;
     st.truncated = NO;
     st.visited = 0;
+    st.hitTest = HuntXGuestFlag(@"tree_hit_test");
+    st.budgetHit = NO;
+    st.budgetMs = (double)HuntXGuestFlagInt(@"tree_budget_ms");
+    st.t0 = CFAbsoluteTimeGetCurrent();
 
-    HXGTAddControllers(resp, topWindows);
+    BOOL kbVisible = HXGTKeyboardVisibleNow(windows);
+    BOOL skipForKeyboard = kbVisible && !HuntXGuestFlag(@"tree_when_keyboard");
+
     resp[@"windows"] = @(windows.count);
-    for (UIWindow *w in windows) {
-        @try {
-            HXGTVisit(w, 0, YES, 1.0, &st, elements);
-        } @catch (NSException *e) {
+    if (!skipForKeyboard) {
+        HXGTAddControllers(resp, topWindows);
+        HuntXGuestBreadcrumbPush("tree_dump:walk");
+        for (UIWindow *w in windows) {
+            @try {
+                HXGTVisit(w, 0, YES, 1.0, &st, elements);
+            } @catch (NSException *e) {
+            }
+            if (st.budgetHit) break;
+            if (st.truncated && (NSInteger)elements.count >= maxElements) break;
         }
-        if (st.truncated && (NSInteger)elements.count >= maxElements) break;
+        HuntXGuestBreadcrumbPop();
     }
     resp[@"ok"] = @YES;
     resp[@"guest_active"] = @YES;
     resp[@"count"] = @(elements.count);
     resp[@"truncated"] = @(st.truncated);
+    HuntXGuestBreadcrumbPush("tree_dump:modals");
     @try {
         resp[@"modals"] = HuntXGuestModalsSnapshot();
         resp[@"events_tail"] = HuntXGuestEventsSnapshot(0, 10);
@@ -512,11 +598,36 @@ static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly, BOO
         resp[@"modals"] = @[];
         resp[@"events_tail"] = @[];
     }
+    HuntXGuestBreadcrumbPop();
+    HuntXGuestBreadcrumbPush("tree_dump:account");
     @try { resp[@"account"] = HuntXGuestAccountSnapshot() ?: [NSNull null]; } @catch (NSException *e) { resp[@"account"] = [NSNull null]; }
+    HuntXGuestBreadcrumbPop();
+    HuntXGuestBreadcrumbPush("tree_dump:keyboard");
     @try { resp[@"keyboard"] = HuntXGuestKeyboardSnapshot(); } @catch (NSException *e) { resp[@"keyboard"] = @{@"visible": @NO, @"frame": @{@"x": @0, @"y": @0, @"w": @0, @"h": @0}, @"top": [NSNull null], @"ts": @0}; }
+    HuntXGuestBreadcrumbPop();
+    HuntXGuestBreadcrumbPush("tree_dump:toasts");
     @try { resp[@"toasts"] = HuntXGuestToastsSnapshot(); } @catch (NSException *e) { resp[@"toasts"] = @[]; }
-    @try { resp[@"player"] = HuntXGuestPlayerSnapshot(topWindows) ?: [NSNull null]; } @catch (NSException *e) { resp[@"player"] = [NSNull null]; }
+    HuntXGuestBreadcrumbPop();
+    HuntXGuestBreadcrumbPush("tree_dump:player");
+    if (skipForKeyboard) {
+        resp[@"player"] = [NSNull null];
+    } else {
+        @try { resp[@"player"] = HuntXGuestPlayerSnapshot(topWindows) ?: [NSNull null]; } @catch (NSException *e) { resp[@"player"] = [NSNull null]; }
+    }
+    HuntXGuestBreadcrumbPop();
     @try { resp[@"heartbeat"] = HuntXGuestHeartbeatSnapshot(); } @catch (NSException *e) { resp[@"heartbeat"] = @{@"main_ts": @0, @"lag_ms": @0, @"pid": @(getpid())}; }
+    resp[@"skipped_keyboard"] = @(skipForKeyboard);
+    resp[@"keyboard_visible_detected"] = @(kbVisible);
+    resp[@"budget_hit"] = @(st.budgetHit);
+    resp[@"budget_ms"] = @(st.budgetMs);
+    resp[@"walk_ms"] = HXGTRound((CGFloat)((CFAbsoluteTimeGetCurrent() - st.t0) * 1000.0));
+    resp[@"visited"] = @(st.visited);
+    if (skipForKeyboard) {
+        resp[@"top_vc"] = [NSNull null];
+        resp[@"vc_stack"] = @[];
+        resp[@"presented"] = [NSNull null];
+        resp[@"key_window"] = [NSNull null];
+    }
     if (!HuntXGuestFlag(@"modals")) {
         resp[@"modals"] = @[];
         // Тосты — события type:"toast"; при выключенных модалках оставляем их, если тосты включены.
@@ -546,6 +657,9 @@ static NSDictionary *HXGTDumpOnMain(NSInteger maxElements, BOOL visibleOnly, BOO
     resp[@"onscreen"] = @(onscreenOnly);
     resp[@"filtered_onscreen"] = @(st.filtered);
     resp[@"elements"] = elements;
+    HuntXGuestBreadcrumbPop();
+    HuntXGuestBreadcrumbPush("tree_dump:done");
+    HuntXGuestBreadcrumbPop();
     return resp;
 }
 
@@ -555,6 +669,8 @@ NSDictionary *HuntXGuestTreeDumpCurrentProcessOnScreen(NSInteger maxElements, BO
             return HXGTDumpOnMain(maxElements, visibleOnly, onscreenOnly);
         } @catch (NSException *e) {
             return @{@"ok": @NO, @"error": @"exception", @"detail": e.reason ?: @""};
+        } @finally {
+            HuntXGuestBreadcrumbReset();
         }
     }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -566,6 +682,9 @@ NSDictionary *HuntXGuestTreeDumpCurrentProcessOnScreen(NSInteger maxElements, BO
                 r = HXGTDumpOnMain(maxElements, visibleOnly, onscreenOnly);
             } @catch (NSException *e) {
                 r = @{@"ok": @NO, @"error": @"exception", @"detail": e.reason ?: @""};
+            } @finally {
+                // hun117: если обход упал с исключением, крошка не должна залипнуть.
+                HuntXGuestBreadcrumbReset();
             }
             @synchronized (box) {
                 box[@"r"] = r ?: @{@"ok": @NO, @"error": @"empty"};

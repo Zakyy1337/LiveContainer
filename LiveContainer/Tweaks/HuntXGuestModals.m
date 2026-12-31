@@ -215,6 +215,8 @@ static void HXGMRecordDismiss(UIViewController *target) {
 
 - (void)hxgm_presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
     [self hxgm_presentViewController:viewControllerToPresent animated:flag completion:completion];
+    BOOL hxbcOnMain = [NSThread isMainThread];
+    if (hxbcOnMain) HuntXGuestBreadcrumbPush("modal_hook");
     @try {
         if ([NSThread isMainThread]) {
             HXGMRecordPresent(self, viewControllerToPresent);
@@ -232,12 +234,14 @@ static void HXGMRecordDismiss(UIViewController *target) {
         }
     } @catch (NSException *e) {
     }
+    if (hxbcOnMain) HuntXGuestBreadcrumbPop();
 }
 
 - (void)hxgm_dismissViewControllerAnimated:(BOOL)flag completion:(void (^)(void))completion {
     // После закрытия без анимации связь между контроллерами уже потеряна,
     // поэтому цель закрытия определяем чтением до вызова оригинала.
     BOOL onMain = [NSThread isMainThread];
+    if (onMain) HuntXGuestBreadcrumbPush("modal_hook");
     UIViewController *target = nil;
     BOOL nested = NO;
     if (onMain) {
@@ -260,6 +264,7 @@ static void HXGMRecordDismiss(UIViewController *target) {
         if (onMain && target && !nested) HXGMRecordDismiss(target);
     } @catch (NSException *e) {
     }
+    if (onMain) HuntXGuestBreadcrumbPop();
 }
 
 @end
