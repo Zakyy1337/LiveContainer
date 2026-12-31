@@ -61,7 +61,7 @@ static BOOL HXTMIsSensitiveKey(NSString *key) {
 }
 
 // Безопасный вызов 0-аргументного ObjC-метода, возвращающего объект (return type '@').
-static id HXTMSafeCallId(id target, const char *selName) {
+__attribute__((unused)) static id HXTMSafeCallId(id target, const char *selName) {
     if (!target || !selName) return nil;
     @try {
         SEL sel = sel_registerName(selName);
@@ -80,7 +80,7 @@ static id HXTMSafeCallId(id target, const char *selName) {
 }
 
 // Безопасный вызов 0-аргументного ObjC-метода, возвращающего BOOL / целое.
-static NSNumber *HXTMSafeCallBool(id target, const char *selName) {
+__attribute__((unused)) static NSNumber *HXTMSafeCallBool(id target, const char *selName) {
     if (!target || !selName) return nil;
     @try {
         SEL sel = sel_registerName(selName);
@@ -101,135 +101,10 @@ static NSNumber *HXTMSafeCallBool(id target, const char *selName) {
 
 #pragma mark - 1. Account (best-effort)
 
-static NSArray<NSString *> *HXTMAccountCandidateClassNames(void) {
-    static NSArray<NSString *> *cached = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSMutableArray<NSString *> *list = [NSMutableArray arrayWithArray:@[
-            @"TTAccountManager", @"TTAccountService",
-            @"TTKAccountManager", @"TTKAccountService", @"TTKUserService",
-            @"AWEUserService", @"AWEUserManager", @"AWEAccountManager", @"AWEUserCenter", @"AWEPassportService",
-            @"BDAccountManager", @"BDAccountService", @"BDPassportManager",
-            @"IESAccountManager", @"IESAccountService"
-        ]];
-        unsigned int count = 0;
-        Class *classes = objc_copyClassList(&count);
-        if (classes) {
-            @try {
-                const char *prefixes[] = {"TTAccount", "AWEUserService", "AWEUserManager", "AWEAccount",
-                                          "TTKAccount", "BDAccount", "IESAccount"};
-                const char *suffixes[] = {"Manager", "Service", "Center", "Store", "Context"};
-                for (unsigned int i = 0; i < count && list.count < 45; i++) {
-                    const char *name = class_getName(classes[i]);
-                    if (!name) continue;
-                    BOOL matchedPrefix = NO;
-                    for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
-                        if (strncmp(name, prefixes[p], strlen(prefixes[p])) == 0) {
-                            matchedPrefix = YES;
-                            break;
-                        }
-                    }
-                    if (!matchedPrefix) continue;
-                    if (strstr(name, "View") || strstr(name, "Controller") || strstr(name, "Cell") ||
-                        strstr(name, "Test") || strstr(name, "Mock") || strstr(name, "Request") ||
-                        strstr(name, "Response") || strstr(name, "Error") || strstr(name, "Tracker")) {
-                        continue;
-                    }
-                    size_t nlen = strlen(name);
-                    BOOL matchedSuffix = NO;
-                    for (size_t s = 0; s < sizeof(suffixes) / sizeof(suffixes[0]); s++) {
-                        size_t slen = strlen(suffixes[s]);
-                        if (nlen >= slen && strcmp(name + nlen - slen, suffixes[s]) == 0) {
-                            matchedSuffix = YES;
-                            break;
-                        }
-                    }
-                    if (!matchedSuffix) continue;
-                    NSString *ns = @(name);
-                    if (![list containsObject:ns]) [list addObject:ns];
-                }
-            } @catch (NSException *e) {
-            } @finally {
-                free(classes);
-            }
-        }
-        cached = [list copy];
-    });
-    return cached;
-}
-
-id HuntXGuestAccountSnapshot(void) {
+// hun115: опрос синглтонов TikTok через runtime убран — вызов +sharedInstance/-currentUser
+// у чужих классов на главном потоке ронял TikTok. Только NSUserDefaults, в фоне, с кешем.
+static id HXTMAccountFromDefaults(void) {
     @try {
-        const char *singletonSels[] = {"sharedInstance", "defaultService", "sharedManager", "sharedService", "defaultManager", "shared"};
-        const char *userSels[] = {"currentUser", "currentUserModel", "user", "userModel", "currentAccount", "accountUser"};
-        const char *loginSels[] = {"isLogin", "isLoggedIn", "hasLogin"};
-        const char *uidSels[] = {"userID", "userId", "uid", "accountID"};
-        const char *handleSels[] = {"uniqueID", "uniqueId", "shortID", "shortId", "handle", "username", "userName"};
-        const char *nickSels[] = {"nickname", "nickName", "displayName", "name"};
-
-        for (NSString *clsName in HXTMAccountCandidateClassNames()) {
-            Class cls = objc_lookUpClass(clsName.UTF8String);
-            if (!cls) continue;
-
-            NSMutableArray *targets = [NSMutableArray arrayWithObject:cls];
-            for (size_t i = 0; i < sizeof(singletonSels) / sizeof(singletonSels[0]); i++) {
-                id inst = HXTMSafeCallId(cls, singletonSels[i]);
-                if (inst && ![targets containsObject:inst]) {
-                    [targets addObject:inst];
-                    break;
-                }
-            }
-
-            for (id target in targets) {
-                NSNumber *loggedIn = nil;
-                for (size_t i = 0; i < sizeof(loginSels) / sizeof(loginSels[0]); i++) {
-                    loggedIn = HXTMSafeCallBool(target, loginSels[i]);
-                    if (loggedIn) break;
-                }
-
-                id model = nil;
-                for (size_t i = 0; i < sizeof(userSels) / sizeof(userSels[0]); i++) {
-                    model = HXTMSafeCallId(target, userSels[i]);
-                    if (model) break;
-                }
-
-                NSString *uid = nil;
-                NSString *handle = nil;
-                NSString *nickname = nil;
-                if (model) {
-                    if (!loggedIn) {
-                        for (size_t i = 0; i < sizeof(loginSels) / sizeof(loginSels[0]); i++) {
-                            loggedIn = HXTMSafeCallBool(model, loginSels[i]);
-                            if (loggedIn) break;
-                        }
-                    }
-                    for (size_t i = 0; i < sizeof(uidSels) / sizeof(uidSels[0]); i++) {
-                        uid = HXTMStringOrNumber(HXTMSafeCallId(model, uidSels[i]), 64);
-                        if (uid.length) break;
-                    }
-                    for (size_t i = 0; i < sizeof(handleSels) / sizeof(handleSels[0]); i++) {
-                        handle = HXTMStringOrNumber(HXTMSafeCallId(model, handleSels[i]), 64);
-                        if (handle.length) break;
-                    }
-                    for (size_t i = 0; i < sizeof(nickSels) / sizeof(nickSels[0]); i++) {
-                        nickname = HXTMStringOrNumber(HXTMSafeCallId(model, nickSels[i]), 100);
-                        if (nickname.length) break;
-                    }
-                }
-
-                if (uid.length || handle.length || nickname.length || loggedIn) {
-                    if (!loggedIn && (uid.length || handle.length)) loggedIn = @YES;
-                    return @{
-                        @"logged_in": loggedIn ?: (id)[NSNull null],
-                        @"uid": uid ?: (id)[NSNull null],
-                        @"handle": handle ?: (id)[NSNull null],
-                        @"nickname": nickname ?: (id)[NSNull null],
-                        @"source": [NSString stringWithFormat:@"runtime:%@", clsName]
-                    };
-                }
-            }
-        }
-
         // Запасной путь: NSUserDefaults (строго без секретов/токенов/сессий).
         NSDictionary *defs = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
         NSString *uid = nil;
@@ -266,6 +141,35 @@ id HuntXGuestAccountSnapshot(void) {
     } @catch (NSException *e) {
     }
     return [NSNull null];
+}
+
+static id gHXAcctCache = nil;
+static double gHXAcctTs = 0.0;
+static BOOL gHXAcctBusy = NO;
+
+id HuntXGuestAccountSnapshot(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    double now = [[NSDate date] timeIntervalSince1970];
+    id cached = nil;
+    BOOL kick = NO;
+    @synchronized (lock) {
+        cached = gHXAcctCache;
+        if (!gHXAcctBusy && (now - gHXAcctTs) > 10.0) { gHXAcctBusy = YES; kick = YES; }
+    }
+    if (kick) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            id r = nil;
+            @try { r = HXTMAccountFromDefaults(); } @catch (NSException *e) { r = nil; }
+            @synchronized (lock) {
+                gHXAcctCache = r;
+                gHXAcctTs = [[NSDate date] timeIntervalSince1970];
+                gHXAcctBusy = NO;
+            }
+        });
+    }
+    return cached ?: [NSNull null];
 }
 
 #pragma mark - 2. Keyboard
@@ -594,57 +498,8 @@ id HuntXGuestPlayerSnapshot(NSArray *topWindows) {
             player = HXTMFindAVPlayerInLayer(cell.layer, 0, &lv);
         }
 
-        // Попробовать достать awemeId / модель из ячейки или её responder-цепочки (VC).
+        // hun115: вызовы геттеров у ячейки/VC/модели убраны (риск побочных эффектов на главном потоке).
         NSString *itemId = nil;
-        id awemeModel = nil;
-        NSMutableArray *holders = [NSMutableArray arrayWithObject:cell];
-        UIResponder *resp = cell.nextResponder;
-        for (int i = 0; i < 4 && resp; i++, resp = resp.nextResponder) {
-            if ([resp isKindOfClass:[UIViewController class]]) {
-                [holders addObject:resp];
-                break;
-            }
-        }
-        const char *directIdSels[] = {"awemeId", "awemeID", "itemID", "itemId"};
-        const char *modelSels[] = {"aweme", "awemeModel", "model", "currentAweme", "itemModel"};
-        for (id h in holders) {
-            if (!itemId) {
-                for (size_t i = 0; i < sizeof(directIdSels) / sizeof(directIdSels[0]); i++) {
-                    itemId = HXTMStringOrNumber(HXTMSafeCallId(h, directIdSels[i]), 64);
-                    if (itemId.length) break;
-                }
-            }
-            if (!awemeModel) {
-                for (size_t i = 0; i < sizeof(modelSels) / sizeof(modelSels[0]); i++) {
-                    awemeModel = HXTMSafeCallId(h, modelSels[i]);
-                    if (awemeModel) break;
-                }
-            }
-            if (!player) {
-                id cand = HXTMSafeCallId(h, "avPlayer") ?: HXTMSafeCallId(h, "player");
-                if ([cand isKindOfClass:[AVPlayer class]]) player = (AVPlayer *)cand;
-            }
-        }
-        if (awemeModel) {
-            if (!itemId) {
-                const char *mIdSels[] = {"itemID", "itemId", "awemeID", "awemeId", "aid"};
-                for (size_t i = 0; i < sizeof(mIdSels) / sizeof(mIdSels[0]); i++) {
-                    itemId = HXTMStringOrNumber(HXTMSafeCallId(awemeModel, mIdSels[i]), 64);
-                    if (itemId.length) break;
-                }
-            }
-            if (!desc) {
-                desc = HXTMClip(HXTMSafeCallId(awemeModel, "desc") ?: HXTMSafeCallId(awemeModel, "contentDesc"), 300);
-            }
-            if (!author) {
-                id aObj = HXTMSafeCallId(awemeModel, "author");
-                if (aObj) {
-                    author = HXTMStringOrNumber(HXTMSafeCallId(aObj, "uniqueID") ?:
-                                                HXTMSafeCallId(aObj, "uniqueId") ?:
-                                                HXTMSafeCallId(aObj, "nickname"), 100);
-                }
-            }
-        }
 
         NSNumber *playing = nil;
         NSNumber *positionS = nil;

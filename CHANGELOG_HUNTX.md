@@ -40,3 +40,5 @@
 - Тосты (классы с `Toast`/`HUD`/`Tip`/`Snackbar`/`Notice`, перехват `didMoveToWindow` с pointer-кэшем классов) также пишутся в `/guest/events` как `type:"toast"`.
 - `GET /guest/health` → `{ok, alive, main_lag_ms, last_main_ts, age_s, pid, container}`: читает `heartbeat-<pid>.json` из App Group без запроса к гостю (`alive = age_s < 3 && lag_ms < 2000`).
 - `GET /guest/introspect?prefix=AWEUser&max=200` → `{ok, classes, matches:[{cls, selectors}]}`: список классов рантайма гостя и их селекторов через файловый канал (`kind:"introspect"`).
+
+- hun115: фикс вылета TikTok при /guest/tree — убран runtime-опрос синглтонов аккаунта (objc_copyClassList + sharedInstance на главном потоке) и вызовы геттеров модели в player; account теперь только из NSUserDefaults в фоне с кешем 10 с.
